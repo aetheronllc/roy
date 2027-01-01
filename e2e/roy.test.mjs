@@ -4,9 +4,8 @@
 //     npx tauri build --no-bundle      (last: cargo leaves a development build in its place)
 //     npm run e2e
 //
-// On Windows the app keeps its settings in the real AppData, which this would overwrite, so
-// there it runs only in CI. Needs tauri-driver and a WebDriver for the system web view. Works on Linux and Windows;
-// macOS has no driver for WKWebView.
+// Linux only: needs tauri-driver, WebKitWebDriver and xdotool. macOS has no driver for its web
+// view, and on GitHub's Windows machines the one for WebView2 does not connect.
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -19,21 +18,16 @@ import { after, before, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { KEYS, Roy, startDriver } from './driver.mjs'
 
-const exe = process.platform === 'win32' ? '.exe' : ''
-const bin = (p) => resolve(`src-tauri/target/release/${p}${exe}`)
+const bin = (p) => resolve(`src-tauri/target/release/${p}`)
 const MB = 1024 * 1024
 
 const home = mkdtempSync(join(tmpdir(), 'roy-e2e-'))
 const downloads = join(home, 'Downloads')
-const data =
-  process.platform === 'win32'
-    ? join(process.env.APPDATA, 'uz.aetheron.roy')
-    : join(home, 'data', 'uz.aetheron.roy')
+const data = join(home, 'data', 'uz.aetheron.roy')
 const swarmDir = join(home, 'swarm')
 const env = {
   HOME: home, XDG_DATA_HOME: join(home, 'data'), XDG_CONFIG_HOME: join(home, 'config'), XDG_CACHE_HOME: join(home, 'cache'),
 }
-if (process.platform === 'win32' && !process.env.CI) throw new Error('not on your own computer, see the top')
 const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
 
 let driver, swarm, web, webUrl, magnet, roy
@@ -214,7 +208,7 @@ async function pickInDialog(path) {
   assert.equal(open(), '', 'the dialog is closed')
 }
 
-test('sharing a folder gives a link and never deletes the originals', { skip: process.platform !== 'linux' }, async () => {
+test('sharing a folder gives a link and never deletes the originals', async () => {
   const mine = join(home, 'Holiday')
   mkdirSync(join(mine, 'video'), { recursive: true })
   writeFileSync(join(mine, 'video', 'sea.mp4'), 'x'.repeat(300_000))
