@@ -281,7 +281,12 @@ fn take_magnet_links(handle: AppHandle) -> Res<()> {
 
 #[tauri::command]
 fn ready(window: WebviewWindow) -> Res<()> {
-    window.show().and_then(|_| window.set_focus()).map_err(text)
+    window
+        .show()
+        .and_then(|_| window.set_focus())
+        .map_err(text)?;
+    tracing::info!("window shown"); // scripts/smoke.sh looks for this
+    Ok(())
 }
 
 // ---- helpers ----

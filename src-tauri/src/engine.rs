@@ -14,14 +14,14 @@ use anyhow::{Context, bail};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
-    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
-    limits::LimitsConfig,
+    ListOnlyResponse, ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions,
+    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
+    dht::DhtPersistenceConfig, limits::LimitsConfig,
 };
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, task::JoinSet};
 
 use crate::{
     pieces,
@@ -265,23 +265,14 @@ impl Engine {
     /// For a magnet this waits until some peer sends the file list, however long that
     /// takes; drop the future to give up.
     pub async fn preview(&self, source: &str) -> anyhow::Result<Preview> {
-        let add = match classify(source)? {
-            Source::Magnet(m) => AddTorrent::from_url(m),
-            Source::Web(u) => AddTorrent::from_bytes(download(&u).await?),
-            Source::File(p) => AddTorrent::from_bytes(
-                read_file(&p)
+        let list = match classify(source)? {
+            Source::Magnet(m) => self.ask_peers(m).await?,
+            Source::Web(u) => read_torrent(&self.session, download(&u).await?).await?,
+            Source::File(p) => {
+                let bytes = read_file(&p)
                     .await
-                    .with_context(|| format!("cannot read {}", p.display()))?,
-            ),
-        };
-        let opts = AddTorrentOptions {
-            list_only: true,
-            ..Default::default()
-        };
-        let list = match self.session.add_torrent(add, Some(opts)).await? {
-            AddTorrentResponse::ListOnly(l) => l,
-            AddTorrentResponse::AlreadyManaged(..) | AddTorrentResponse::Added(..) => {
-                bail!("unexpected answer from the engine")
+                    .with_context(|| format!("cannot read {}", p.display()))?;
+                read_torrent(&self.session, bytes).await?
             }
         };
 
@@ -332,6 +323,36 @@ impl Engine {
             files,
             existing,
         })
+    }
+
+    /// Gets the list of files behind a magnet link.
+    ///
+    /// The engine asks every peer once, and hears of new ones when a tracker answers again,
+    /// a minute later. One dropped connection to the only seeder would cost that minute, so
+    /// start over a few times meanwhile. The first answer wins and the rest are dropped.
+    async fn ask_peers(&self, magnet: String) -> anyhow::Result<ListOnlyResponse> {
+        let mut tries = JoinSet::new();
+        let ask = || {
+            let (session, magnet) = (self.session.clone(), magnet.clone());
+            async move { list_only(&session, AddTorrent::from_url(magnet)).await }
+        };
+        tries.spawn(ask());
+        let mut pauses = [5, 10, 20, 40].into_iter();
+        let mut pause = pauses.next();
+        loop {
+            tokio::select! {
+                Some(done) = tries.join_next() => match done.context("the engine crashed")? {
+                    Ok(list) => return Ok(list),
+                    // Nobody else is asking: the link is bad, or there is no one to ask.
+                    Err(e) if tries.is_empty() => return Err(e),
+                    Err(e) => tracing::debug!("one of the tries failed: {e:#}"),
+                },
+                _ = tokio::time::sleep(Duration::from_secs(pause.unwrap_or(0))), if pause.is_some() => {
+                    tries.spawn(ask());
+                    pause = pauses.next();
+                }
+            }
+        }
     }
 
     pub fn forget_preview(&self, hash: &str) {
@@ -715,6 +736,24 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+async fn list_only(
+    session: &Arc<Session>,
+    add: AddTorrent<'_>,
+) -> anyhow::Result<ListOnlyResponse> {
+    let opts = AddTorrentOptions {
+        list_only: true,
+        ..Default::default()
+    };
+    match session.add_torrent(add, Some(opts)).await? {
+        AddTorrentResponse::ListOnly(l) => Ok(l),
+        _ => bail!("unexpected answer from the engine"),
+    }
+}
+
+async fn read_torrent(session: &Arc<Session>, bytes: Vec<u8>) -> anyhow::Result<ListOnlyResponse> {
+    list_only(session, AddTorrent::from_bytes(bytes)).await
 }
 
 /// A torrent file with a million pieces is 20 MB. Anything far beyond is not a torrent.

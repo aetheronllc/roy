@@ -47,6 +47,16 @@ struct Swarm {
 impl Swarm {
     /// Seeds "Album" with the given files.
     async fn new(files: &[(&str, Vec<u8>)]) -> Self {
+        Self::with_drops(files, 0).await
+    }
+
+    /// The same, but the first few connections to the seeder are cut off.
+    async fn with_drops(files: &[(&str, Vec<u8>)], mut drops: usize) -> Self {
+        // RUST_LOG=librqbit=debug explains a failure.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let dir = tempfile::tempdir().unwrap();
         let content = dir.path().join("seed").join("Album");
         for (name, data) in files {
@@ -71,7 +81,23 @@ impl Swarm {
         )
         .await
         .unwrap();
-        let port = seeder.listen_addr().unwrap().port();
+        let mut port = seeder.listen_addr().unwrap().port();
+        if drops > 0 {
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let behind = std::mem::replace(&mut port, front.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                while let Ok((mut a, _)) = front.accept().await {
+                    if drops > 0 {
+                        drops -= 1;
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        let mut b = tokio::net::TcpStream::connect(("127.0.0.1", behind)).await?;
+                        tokio::io::copy_bidirectional(&mut a, &mut b).await
+                    });
+                }
+            });
+        }
 
         // The smallest tracker that works: always answers "the seeder".
         let mut answer = b"d8:intervali60e5:peers6:\x7f\x00\x00\x01".to_vec();
@@ -276,6 +302,22 @@ async fn magnet_with_chosen_files() {
     })
     .await;
     assert_eq!(read(s.downloads().join("Album/c.bin")), noise(MB, 5));
+}
+
+/// The only seeder hangs up at first. Waiting for the tracker would take a minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_survives_a_dropped_connection() {
+    let s = Swarm::with_drops(&[("a.bin", noise(MB, 9))], 2).await;
+    let e = s.engine().await;
+    let t0 = Instant::now();
+    let p = tokio::time::timeout(Duration::from_secs(40), e.preview(&s.magnet)).await;
+    assert_eq!(p.expect("still waiting").unwrap().files.len(), 1);
+    assert!(t0.elapsed() > Duration::from_secs(4), "nothing was dropped");
+
+    // A link that cannot work says so at once.
+    let t0 = Instant::now();
+    assert!(e.preview("magnet:?dn=nothing").await.is_err());
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test(flavor = "multi_thread")]

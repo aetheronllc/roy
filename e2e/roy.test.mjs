@@ -1,7 +1,7 @@
 // Drives the built app like a person would, with a swarm on localhost:
 //
-//     npx tauri build --no-bundle
 //     (cd src-tauri && cargo build --release --example local_swarm)
+//     npx tauri build --no-bundle      (last: cargo leaves a development build in its place)
 //     npm run e2e
 //
 // Needs tauri-driver and a WebDriver for the system web view. Works on Linux and Windows;

@@ -79,7 +79,7 @@ cd src-tauri && cargo test
 
 The tests start a seeder and a tracker on localhost and download from them for real.
 `tests/hostile.rs` opens torrents made to do harm, and `npm run e2e` drives the built app
-(Linux, needs `tauri-driver`). `cargo run --example local_swarm` gives you the same swarm to play with.
+(Linux, needs `tauri-driver`, see the top of `e2e/roy.test.mjs`). `cargo run --example local_swarm` gives you the same swarm to play with.
 
 | Where | What |
 | --- | --- |
