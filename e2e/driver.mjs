@@ -27,8 +27,12 @@ export async function startDriver(env) {
 
 export class Roy {
   static async launch(application, args = []) {
+    const options = { application, args }
+    // Where WebView2 keeps the app's data, and with it the port the driver connects to.
+    if (process.platform === 'win32')
+      options.webviewOptions = { userDataFolder: `${process.env.LOCALAPPDATA}\\uz.aetheron.roy\\EBWebView` }
     const s = await call('POST', '/session', {
-      capabilities: { alwaysMatch: { browserName: 'wry', 'tauri:options': { application, args } } },
+      capabilities: { alwaysMatch: { browserName: 'wry', 'tauri:options': options } },
     })
     const roy = new Roy()
     roy.path = `/session/${s.sessionId}`

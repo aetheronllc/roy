@@ -3,6 +3,7 @@
 # and waits for its window. For throwaway machines in CI.
 set -euo pipefail
 out=$1
+PS4="+ "; set -x
 mkdir -p smoke
 
 case "$(uname)" in
@@ -17,14 +18,14 @@ case "$(uname)" in
     run=(dbus-run-session --)
     ;;
   Darwin)
-    hdiutil attach -quiet -nobrowse -mountpoint /tmp/roy-dmg "$(ls "$out"/*.dmg)"
+    hdiutil attach -nobrowse -mountpoint /tmp/roy-dmg "$(ls "$out"/*.dmg)"
     cp -R /tmp/roy-dmg/Roy.app /Applications/
     hdiutil detach -quiet /tmp/roy-dmg
     app=/Applications/Roy.app/Contents/MacOS/roy
     codesign --verify --deep --strict /Applications/Roy.app
-    lipo -archs "$app" | grep -q x86_64 && lipo -archs "$app" | grep -q arm64
+    lipo "$app" -verify_arch x86_64 arm64
     plutil -extract NSLocalNetworkUsageDescription raw /Applications/Roy.app/Contents/Info.plist
-    plutil -p /Applications/Roy.app/Contents/Info.plist | grep -q magnet
+    grep -q magnet <(plutil -convert xml1 -o - /Applications/Roy.app/Contents/Info.plist)
     run=()
     ;;
   *)

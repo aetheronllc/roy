@@ -5,6 +5,35 @@ on:
 permissions:
   contents: read
 jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci && rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: npx tauri build --bundles dmg --target universal-apple-darwin
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir out
+          find src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name 'Roy*-setup.exe' -o -name 'Roy*.dmg' -o -name 'Roy*.deb' -o -name 'Roy*.rpm' -o -name 'Roy*.AppImage' \) -exec cp {} out/ \;
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            cp src-tauri/target/release/roy.exe "out/Roy_${version}_x64-portable.exe"
+          fi
+          ls -l out
+          [[ -n "$(ls out)" ]]
+      - name: Install it and see the window
+        shell: bash
+        run: bash scripts/try-package.sh out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: installed-mac
+          path: smoke/*.png
   win:
     runs-on: windows-latest
     steps:
@@ -36,11 +65,3 @@ jobs:
           taskkill //F //T //IM roy.exe || true
           taskkill //F //IM msedgewebview2.exe || true
           npm run e2e
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: screenshot-win
-          path: |
-            smoke/*.png
-            e2e/shots/*.png
-          if-no-files-found: ignore
