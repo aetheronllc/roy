@@ -207,6 +207,19 @@ async fn impossible_sizes() {
     }
 }
 
+/// Not every odd torrent is hostile: some tools, rqbit among them, add a spare hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn spare_hash_is_fine() {
+    let d = tempfile::tempdir().unwrap();
+    let e = engine(d.path()).await;
+    let t = Evil {
+        length: 32768,
+        hashes: 3,
+        ..Default::default()
+    };
+    assert!(open(&e, d.path(), &t.bytes()).await.is_ok());
+}
+
 /// Flip bytes at random; the engine may refuse but never fall over.
 #[tokio::test(flavor = "multi_thread")]
 async fn damaged_files() {

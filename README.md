@@ -78,7 +78,8 @@ cd src-tauri && cargo test
 ```
 
 The tests start a seeder and a tracker on localhost and download from them for real.
-`cargo run --example local_swarm` gives you the same swarm to play with.
+`tests/hostile.rs` opens torrents made to do harm, and `npm run e2e` drives the built app
+(Linux, needs `tauri-driver`). `cargo run --example local_swarm` gives you the same swarm to play with.
 
 | Where | What |
 | --- | --- |
@@ -86,6 +87,16 @@ The tests start a seeder and a tracker on localhost and download from them for r
 | `src-tauri/src/stream.rs` | Local server that feeds a file to a player while it downloads |
 | `src-tauri/src/app.rs` | Window, tray, notifications, commands for the interface |
 | `src/` | The interface: Svelte and canvas |
+
+## Security
+
+Torrents and links come from strangers, so Roy treats them that way: names cannot lead out of the
+download folder, sizes are checked before memory is reserved, programs from a torrent are never
+started on a click, and the window cannot load or contact anything outside the app. The server
+that feeds your player listens on 127.0.0.1 only, behind a random address.
+
+Found a hole? Please report it privately through *Security, Report a vulnerability* in this
+repository.
 
 ## Thanks
 

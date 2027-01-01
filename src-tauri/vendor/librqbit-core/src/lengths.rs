@@ -80,9 +80,10 @@ impl Lengths {
             .try_fold(0u64, |sum, d| sum.checked_add(d.len))
             .ok_or(Error::BadTorrentSizes)?;
         let lengths = Lengths::new(total_length, torrent.piece_length)?;
-        // Roy: one SHA-1 hash per piece, no more and no less. This also ties the memory
-        // used for bookkeeping to the real size of the torrent file.
-        if torrent.pieces.as_ref().len() as u64 != lengths.total_pieces() as u64 * 20 {
+        // Roy: every piece needs its SHA-1 hash. This also ties the memory used for bookkeeping
+        // to the real size of the torrent file. Spare hashes are harmless, and rqbit itself
+        // writes one when the size is a multiple of the piece length.
+        if (torrent.pieces.as_ref().len() as u64) < lengths.total_pieces() as u64 * 20 {
             return Err(Error::BadTorrentSizes);
         }
         Ok(lengths)

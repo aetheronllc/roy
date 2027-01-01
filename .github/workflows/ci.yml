@@ -37,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb imagemagick dbus-x11 openbox
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb imagemagick dbus-x11 openbox webkit2gtk-driver
       - run: npm ci
       - run: npm run check
       - run: npx tauri build --no-bundle
@@ -49,9 +49,20 @@ jobs:
       - name: Download something in the real app
         shell: bash
         run: bash scripts/smoke.sh
+      - name: End-to-end tests
+        if: runner.os == 'Linux'
+        run: |
+          cargo install tauri-driver --locked
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1280x860x24 > /dev/null 2>&1 &
+          sleep 1
+          openbox > /dev/null 2>&1 &
+          dbus-run-session -- npm run e2e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshot-${{ matrix.os }}
-          path: smoke/*.png
+          path: |
+            smoke/*.png
+            e2e/shots/*.png
           if-no-files-found: ignore

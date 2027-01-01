@@ -5,8 +5,7 @@ with a `Roy:` comment. Drop a folder and its `[patch.crates-io]` line once the f
 
 `librqbit-core`: what a torrent claims about itself is checked before anything uses it.
 
-- A piece length of zero, sizes that overflow, and a number of hashes that does not match the
-  number of pieces are refused. They used to crash the engine or reserve memory at will.
+- A piece length of zero, sizes that overflow, and fewer hashes than pieces are refused. They used to crash the engine or reserve memory at will.
 - File names are checked after decoding. Names that Windows reads as another drive, a device or
   a hidden stream of a file are refused there: `C:x.exe` used to escape the download folder.
 
