@@ -1,0 +1,55 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { open } from '@tauri-apps/plugin-dialog'
+import type { Boot, Details, Labels, Preview, Settings, Snapshot } from './types'
+
+const tauri = {
+  boot: () => invoke<Boot>('boot'),
+  snapshot: () => invoke<Snapshot>('snapshot'),
+  details: (id: number) => invoke<Details>('details', { id }),
+  takeOpened: () => invoke<string[]>('take_opened'),
+  preview: (source: string) => invoke<Preview>('preview', { source }),
+  cancelPreview: (source: string) => invoke<void>('cancel_preview', { source }),
+  forgetPreview: (hash: string) => invoke<void>('forget_preview', { hash }),
+  add: (hash: string, folder: string, onlyFiles: number[] | null, paused: boolean) =>
+    invoke<number>('add', { hash, folder, onlyFiles, paused }),
+  setPaused: (id: number, paused: boolean) => invoke<void>('set_paused', { id, paused }),
+  setAllPaused: (paused: boolean) => invoke<void>('set_all_paused', { paused }),
+  remove: (id: number, deleteFiles: boolean) => invoke<void>('remove', { id, deleteFiles }),
+  selectFiles: (id: number, files: number[]) => invoke<void>('select_files', { id, files }),
+  setSettings: (settings: Settings) => invoke<void>('set_settings', { settings }),
+  reveal: (id: number) => invoke<void>('reveal', { id }),
+  openFile: (id: number, file: number) => invoke<void>('open_file', { id, file }),
+  streamUrl: (id: number, file: number) => invoke<string>('stream_url', { id, file }),
+  setLabels: (labels: Labels) => invoke<void>('set_labels', { labels }),
+  magnetHandler: () => invoke<boolean | null>('magnet_handler'),
+  takeMagnetLinks: () => invoke<void>('take_magnet_links'),
+  ready: () => invoke<void>('ready'),
+
+  setTheme: (t: 'light' | 'dark' | null) => getCurrentWindow().setTheme(t),
+  onTick: (f: (s: Snapshot) => void) => listen<Snapshot>('tick', (e) => f(e.payload)),
+  onOpened: (f: () => void) => listen('opened', f),
+  /** Files dragged from the desktop: hover state, then paths. */
+  onDrag: (hover: (over: boolean) => void, drop: (paths: string[]) => void) =>
+    getCurrentWebview().onDragDropEvent(({ payload: p }) => {
+      if (p.type === 'enter') hover(true)
+      else if (p.type === 'leave') hover(false)
+      else if (p.type === 'drop') {
+        hover(false)
+        drop(p.paths)
+      }
+    }),
+  pickTorrents: async () =>
+    (await open({ multiple: true, filters: [{ name: 'Torrent', extensions: ['torrent'] }] })) ?? [],
+  pickFolder: (start: string) => open({ directory: true, defaultPath: start }),
+}
+
+export type Api = typeof tauri
+
+// `npm run dev` in a plain browser gets a pretend engine; release builds drop it.
+export const api: Api =
+  import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)
+    ? (await import('./demo')).demo
+    : tauri

@@ -1,0 +1,774 @@
+//! Everything Roy knows about torrents. No UI or Tauri types in here, so the whole
+//! engine can be tested without a window.
+
+use std::{
+    collections::{HashMap, HashSet},
+    net::{Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, bail};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash, dht::DhtPersistenceConfig,
+    limits::LimitsConfig,
+};
+use parking_lot::{Mutex, RwLock};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Serialize;
+
+use crate::{
+    pieces,
+    settings::{self, MetaMap, Settings},
+    stream::StreamServer,
+};
+
+/// Cells in the thin ribbon of a list row, and in the big map of the side panel.
+const ROW_CELLS: usize = 240;
+const PANEL_CELLS: usize = 1600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// Verifying what is already on disk.
+    Checking,
+    Downloading,
+    Seeding,
+    /// Paused before the download finished.
+    Paused,
+    /// Finished and not seeding.
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Torrent {
+    pub id: usize,
+    pub hash: String,
+    pub name: String,
+    pub state: State,
+    pub error: Option<String>,
+    pub have: u64,
+    /// Size of the files the user picked.
+    pub total: u64,
+    pub uploaded: u64,
+    pub down: u64,
+    pub up: u64,
+    pub peers: usize,
+    pub folder: PathBuf,
+    pub added_at: u64,
+    pub finished_at: Option<u64>,
+    /// Base64 of `pieces::cells`. None once everything is here.
+    pub map: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Snapshot {
+    pub torrents: Vec<Torrent>,
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileRow {
+    pub id: usize,
+    /// Path inside the torrent, always with forward slashes.
+    pub path: String,
+    pub size: u64,
+    pub have: u64,
+    pub included: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerRow {
+    pub addr: String,
+    pub client: Option<String>,
+    /// Bytes since the connection opened; the UI turns these into speeds.
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    pub id: usize,
+    pub files: Vec<FileRow>,
+    pub peers: Vec<PeerRow>,
+    pub map: String,
+    pub piece_count: u32,
+    pub piece_size: u32,
+    pub magnet: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Preview {
+    pub hash: String,
+    pub name: String,
+    pub total: u64,
+    pub files: Vec<FileRow>,
+    /// Already in the list.
+    pub existing: Option<usize>,
+}
+
+struct Pending {
+    torrent: bytes_type::Bytes,
+    peers: Vec<SocketAddr>,
+    subfolder: PathBuf,
+}
+
+/// `librqbit` hands out `bytes::Bytes`; name it once instead of adding a dependency.
+mod bytes_type {
+    pub type Bytes = axum::body::Bytes;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Finished { id: usize, name: String },
+}
+
+pub struct Engine {
+    session: Arc<Session>,
+    api: Api,
+    streams: StreamServer,
+    data_dir: PathBuf,
+    /// The session's own default folder; only used to work out subfolder names.
+    session_folder: PathBuf,
+    settings: RwLock<Settings>,
+    meta: Mutex<MetaMap>,
+    /// Torrents the user is looking at in the "add" sheet, by info hash.
+    pending: Mutex<HashMap<String, Pending>>,
+    /// Seen downloading in this run, so finishing them is news.
+    in_progress: Mutex<HashSet<usize>>,
+}
+
+pub struct EngineOptions {
+    pub data_dir: PathBuf,
+    pub default_folder: PathBuf,
+    /// Off in tests, which talk only to peers they start themselves.
+    pub public_network: bool,
+}
+
+impl Engine {
+    pub async fn start(opts: EngineOptions) -> anyhow::Result<Arc<Self>> {
+        let data_dir = opts.data_dir;
+        std::fs::create_dir_all(&data_dir)
+            .with_context(|| format!("cannot create {}", data_dir.display()))?;
+        let mut settings: Settings = settings::load(&data_dir.join("settings.json"));
+        if settings.folder.as_os_str().is_empty() {
+            settings.folder = opts.default_folder;
+        }
+
+        let public = opts.public_network;
+        let ipv4_only = !has_ipv6();
+        let session_opts = |port: u16, upnp: bool| SessionOptions {
+            dht: public.then(|| DhtSessionConfig {
+                persistence: Some(DhtPersistenceConfig {
+                    config_filename: Some(data_dir.join("dht.json")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: !public,
+            fastresume: true,
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(data_dir.join("session")),
+            }),
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpAndUtp,
+                listen_addr: (Ipv6Addr::UNSPECIFIED, port).into(),
+                ipv4_only,
+                enable_upnp_port_forwarding: public && upnp,
+                ..Default::default()
+            }),
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                peer_opts: Some(PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(5)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ratelimits: limits(&settings),
+            ipv4_only,
+            concurrent_init_limit: Some(2),
+            client_name_and_version: Some(concat!("Roy ", env!("CARGO_PKG_VERSION")).into()),
+            ..Default::default()
+        };
+
+        let session_folder = data_dir.join("unsorted");
+        let first = Session::new_with_opts(
+            session_folder.clone(),
+            session_opts(settings.port, settings.upnp),
+        )
+        .await;
+        let session = match first {
+            Ok(s) => s,
+            // The chosen port may be taken. Working on another one beats not starting.
+            Err(e) if settings.port != 0 => {
+                tracing::warn!(
+                    "port {} did not work, using a free one: {e:#}",
+                    settings.port
+                );
+                Session::new_with_opts(session_folder.clone(), session_opts(0, settings.upnp))
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        let streams = StreamServer::start(session.clone()).await?;
+        Ok(Arc::new(Self {
+            api: Api::new(session.clone(), None),
+            session,
+            streams,
+            meta: Mutex::new(settings::load(&data_dir.join("torrents.json"))),
+            data_dir,
+            session_folder,
+            settings: RwLock::new(settings),
+            pending: Default::default(),
+            in_progress: Default::default(),
+        }))
+    }
+
+    pub fn listen_port(&self) -> Option<u16> {
+        self.session.listen_addr().map(|a| a.port())
+    }
+
+    // ---- settings ----
+
+    pub fn settings(&self) -> Settings {
+        self.settings.read().clone()
+    }
+
+    pub fn set_settings(&self, new: Settings) -> anyhow::Result<()> {
+        if !new.folder.is_absolute() {
+            bail!("the download folder must be a full path");
+        }
+        let l = limits(&new);
+        self.session.ratelimits.set_download_bps(l.download_bps);
+        self.session.ratelimits.set_upload_bps(l.upload_bps);
+        settings::save(&self.data_dir.join("settings.json"), &new)?;
+        *self.settings.write() = new;
+        Ok(())
+    }
+
+    // ---- adding ----
+
+    /// Read a magnet link, info hash, web link or .torrent path and say what is inside.
+    /// For a magnet this waits until some peer sends the file list, however long that
+    /// takes; drop the future to give up.
+    pub async fn preview(&self, source: &str) -> anyhow::Result<Preview> {
+        let add = match classify(source)? {
+            Source::Url(u) => AddTorrent::from_url(u),
+            Source::File(p) => {
+                let bytes = tokio::fs::read(&p)
+                    .await
+                    .with_context(|| format!("cannot read {}", p.display()))?;
+                AddTorrent::from_bytes(bytes)
+            }
+        };
+        let opts = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+        let list = match self.session.add_torrent(add, Some(opts)).await? {
+            AddTorrentResponse::ListOnly(l) => l,
+            AddTorrentResponse::AlreadyManaged(..) | AddTorrentResponse::Added(..) => {
+                bail!("unexpected answer from the engine")
+            }
+        };
+
+        let hash = list.info_hash.as_string();
+        let files = list
+            .info
+            .iter_file_details()
+            .enumerate()
+            .map(|(id, f)| FileRow {
+                id,
+                path: slashes(&f.filename.to_pathbuf()),
+                size: f.len,
+                have: 0,
+                included: true,
+            })
+            .collect::<Vec<_>>();
+        let subfolder = list
+            .output_folder
+            .strip_prefix(&self.session_folder)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let name = match list.info.name() {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => files
+                .first()
+                .map(|f| f.path.clone())
+                .unwrap_or_else(|| hash.clone()),
+        };
+        let existing = self.find(&hash);
+        self.pending.lock().insert(
+            hash.clone(),
+            Pending {
+                torrent: list.torrent_bytes,
+                peers: list.seen_peers,
+                subfolder,
+            },
+        );
+        Ok(Preview {
+            hash,
+            name,
+            total: files.iter().map(|f| f.size).sum(),
+            files,
+            existing,
+        })
+    }
+
+    pub fn forget_preview(&self, hash: &str) {
+        self.pending.lock().remove(hash);
+    }
+
+    /// Start a torrent that `preview` has read.
+    pub async fn add(
+        &self,
+        hash: &str,
+        folder: &Path,
+        only_files: Option<Vec<usize>>,
+        paused: bool,
+    ) -> anyhow::Result<usize> {
+        if !folder.is_absolute() {
+            bail!("the download folder must be a full path");
+        }
+        if only_files.as_ref().is_some_and(Vec::is_empty) {
+            bail!("no files selected");
+        }
+        let (torrent, peers, subfolder) = {
+            let g = self.pending.lock();
+            let p = g
+                .get(hash)
+                .context("this torrent is no longer open, add it again")?;
+            (p.torrent.clone(), p.peers.clone(), p.subfolder.clone())
+        };
+        let target = folder.join(subfolder);
+        let opts = AddTorrentOptions {
+            paused,
+            only_files,
+            // Files already there are checked against the torrent and reused.
+            overwrite: true,
+            output_folder: Some(
+                target
+                    .to_str()
+                    .context("unsupported folder name")?
+                    .to_owned(),
+            ),
+            initial_peers: (!peers.is_empty()).then_some(peers),
+            ..Default::default()
+        };
+        let resp = self
+            .session
+            .add_torrent(AddTorrent::from_bytes(torrent), Some(opts))
+            .await?;
+        self.forget_preview(hash);
+        match resp {
+            AddTorrentResponse::Added(id, _) => {
+                self.meta
+                    .lock()
+                    .entry(hash.to_owned())
+                    .or_default()
+                    .added_at = now();
+                self.save_meta();
+                Ok(id)
+            }
+            AddTorrentResponse::AlreadyManaged(id, _) => Ok(id),
+            AddTorrentResponse::ListOnly(_) => bail!("unexpected answer from the engine"),
+        }
+    }
+
+    fn find(&self, hash: &str) -> Option<usize> {
+        self.session.with_torrents(|it| {
+            for (id, t) in it {
+                if t.info_hash().as_string() == hash {
+                    return Some(id);
+                }
+            }
+            None
+        })
+    }
+
+    // ---- actions ----
+
+    fn handle(&self, id: usize) -> anyhow::Result<Arc<ManagedTorrent>> {
+        self.session
+            .get(TorrentIdOrHash::Id(id))
+            .context("this torrent is no longer in the list")
+    }
+
+    pub async fn pause(&self, id: usize) -> anyhow::Result<()> {
+        let h = self.handle(id)?;
+        if h.is_paused() {
+            return Ok(());
+        }
+        self.session.pause(&h).await
+    }
+
+    pub async fn resume(&self, id: usize) -> anyhow::Result<()> {
+        let h = self.handle(id)?;
+        let failed = matches!(h.stats().state, TorrentStatsState::Error);
+        if !h.is_paused() && !failed {
+            return Ok(());
+        }
+        self.session.unpause(&h).await
+    }
+
+    pub async fn set_all_paused(&self, paused: bool) {
+        let ids: Vec<_> = self
+            .session
+            .with_torrents(|it| it.map(|(id, _)| id).collect());
+        for id in ids {
+            let r = if paused {
+                self.pause(id).await
+            } else {
+                self.resume(id).await
+            };
+            if let Err(e) = r {
+                tracing::warn!("torrent {id}: {e:#}");
+            }
+        }
+    }
+
+    pub async fn remove(&self, id: usize, delete_files: bool) -> anyhow::Result<()> {
+        let hash = self.handle(id)?.info_hash().as_string();
+        self.session
+            .delete(TorrentIdOrHash::Id(id), delete_files)
+            .await?;
+        self.in_progress.lock().remove(&id);
+        self.meta.lock().remove(&hash);
+        self.save_meta();
+        Ok(())
+    }
+
+    pub async fn select_files(&self, id: usize, files: HashSet<usize>) -> anyhow::Result<()> {
+        if files.is_empty() {
+            bail!("no files selected");
+        }
+        self.session
+            .update_only_files(&self.handle(id)?, &files)
+            .await
+    }
+
+    // ---- files on disk ----
+
+    /// The one thing to show in the file manager: the file itself, or the folder.
+    pub fn location(&self, id: usize) -> anyhow::Result<PathBuf> {
+        let h = self.handle(id)?;
+        let folder = h.output_folder().to_path_buf();
+        let only = h.with_metadata(|m| match &m.file_infos[..] {
+            [f] => Some(f.relative_filename.clone()),
+            _ => None,
+        })?;
+        Ok(match only.map(|f| folder.join(f)) {
+            Some(f) if f.exists() => f,
+            _ => folder,
+        })
+    }
+
+    /// Path of one file, and whether it has fully arrived.
+    pub fn file(&self, id: usize, file: usize) -> anyhow::Result<(PathBuf, bool)> {
+        let h = self.handle(id)?;
+        let (rel, len) = h
+            .with_metadata(|m| {
+                m.file_infos
+                    .get(file)
+                    .map(|f| (f.relative_filename.clone(), f.len))
+            })?
+            .context("no such file")?;
+        let have = h.stats().file_progress.get(file).copied().unwrap_or(0);
+        Ok((h.output_folder().join(rel), have >= len))
+    }
+
+    /// A URL a media player can open right now. Makes sure the file is being downloaded;
+    /// the engine then fetches the part being watched first.
+    pub async fn stream_url(&self, id: usize, file: usize) -> anyhow::Result<String> {
+        let h = self.handle(id)?;
+        let (path, _) = self.file(id, file)?;
+        if let Some(mut only) = h.only_files()
+            && !only.contains(&file)
+        {
+            only.push(file);
+            self.session
+                .update_only_files(&h, &only.into_iter().collect())
+                .await?;
+        }
+        self.resume(id).await?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        Ok(self.streams.url(id, file, &name))
+    }
+
+    // ---- looking ----
+
+    pub fn snapshot(&self) -> Snapshot {
+        let handles: Vec<_> = self
+            .session
+            .with_torrents(|it| it.map(|(_, h)| h.clone()).collect());
+        let mut torrents: Vec<_> = handles.iter().map(|h| self.describe(h)).collect();
+        torrents.sort_by_key(|t| std::cmp::Reverse((t.added_at, t.id)));
+        Snapshot {
+            down: torrents.iter().map(|t| t.down).sum(),
+            up: torrents.iter().map(|t| t.up).sum(),
+            torrents,
+        }
+    }
+
+    fn describe(&self, h: &Arc<ManagedTorrent>) -> Torrent {
+        let s = h.stats();
+        let hash = h.info_hash().as_string();
+        let state = match s.state {
+            TorrentStatsState::Initializing { .. } => State::Checking,
+            TorrentStatsState::Error => State::Error,
+            TorrentStatsState::Live if s.finished => State::Seeding,
+            TorrentStatsState::Live => State::Downloading,
+            TorrentStatsState::Paused if s.finished => State::Done,
+            TorrentStatsState::Paused => State::Paused,
+        };
+        let (uploaded, added_at, finished_at) = {
+            let mut g = self.meta.lock();
+            let m = g.entry(hash.clone()).or_default();
+            if s.finished && m.finished_at.is_none() {
+                m.finished_at = Some(now());
+            }
+            (m.track_upload(s.uploaded_bytes), m.added_at, m.finished_at)
+        };
+        let map = (!s.finished && matches!(state, State::Downloading | State::Paused))
+            .then(|| self.cells(h, ROW_CELLS))
+            .flatten();
+        let live = s.live.as_ref();
+        Torrent {
+            id: h.id(),
+            name: h.name().unwrap_or_else(|| hash.clone()),
+            hash,
+            state,
+            error: s.error.map(|e| first_line(&e)),
+            have: s.progress_bytes,
+            total: s.total_bytes,
+            uploaded,
+            down: live.map_or(0, |l| l.download_speed.as_bytes()),
+            up: live.map_or(0, |l| l.upload_speed.as_bytes()),
+            peers: live.map_or(0, |l| l.snapshot.peer_stats.live as usize),
+            folder: h.output_folder().to_path_buf(),
+            added_at,
+            finished_at,
+            map,
+        }
+    }
+
+    fn cells(&self, h: &Arc<ManagedTorrent>, max: usize) -> Option<String> {
+        let (bits, count) = self.api.api_dump_haves(TorrentIdOrHash::Id(h.id())).ok()?;
+        let have: Vec<bool> = bits.iter().by_vals().take(count as usize).collect();
+        let mut wanted = vec![h.only_files().is_none(); have.len()];
+        if let Some(only) = h.only_files() {
+            h.with_metadata(|m| {
+                for f in only.iter().filter_map(|i| m.file_infos.get(*i)) {
+                    for p in f.piece_range_usize() {
+                        if let Some(w) = wanted.get_mut(p) {
+                            *w = true;
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        }
+        Some(BASE64_STANDARD.encode(pieces::cells(&have, &wanted, max)))
+    }
+
+    pub fn details(&self, id: usize) -> anyhow::Result<Details> {
+        let h = self.handle(id)?;
+        let only: Option<HashSet<usize>> = h.only_files().map(|v| v.into_iter().collect());
+        let progress = h.stats().file_progress;
+        let (files, piece_count, piece_size) = h.with_metadata(|m| {
+            let files = m
+                .file_infos
+                .iter()
+                .enumerate()
+                .map(|(i, f)| FileRow {
+                    id: i,
+                    path: slashes(&f.relative_filename),
+                    size: f.len,
+                    have: progress.get(i).copied().unwrap_or(0),
+                    included: only.as_ref().is_none_or(|o| o.contains(&i)),
+                })
+                .collect();
+            (
+                files,
+                m.lengths().total_pieces(),
+                m.lengths().default_piece_length(),
+            )
+        })?;
+        let mut peers: Vec<PeerRow> = h
+            .live()
+            .map(|l| l.per_peer_stats_snapshot(Default::default()).peers)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(addr, p)| PeerRow {
+                addr,
+                client: p.client_name,
+                down: p.counters.fetched_bytes,
+                up: p.counters.uploaded_bytes,
+            })
+            .collect();
+        peers.sort_by(|a, b| {
+            (b.down + b.up)
+                .cmp(&(a.down + a.up))
+                .then(a.addr.cmp(&b.addr))
+        });
+        Ok(Details {
+            id,
+            files,
+            peers,
+            map: self.cells(&h, PANEL_CELLS).unwrap_or_default(),
+            piece_count,
+            piece_size,
+            magnet: magnet(&h),
+        })
+    }
+
+    // ---- housekeeping ----
+
+    /// Call every second or so. Reports finished downloads and applies the seeding limit.
+    pub async fn tick(&self, snap: &Snapshot) -> Vec<Event> {
+        let mut events = Vec::new();
+        let ratio = self.settings.read().seed_ratio;
+        for t in &snap.torrents {
+            match t.state {
+                State::Downloading => {
+                    self.in_progress.lock().insert(t.id);
+                }
+                State::Seeding | State::Done if self.in_progress.lock().remove(&t.id) => {
+                    events.push(Event::Finished {
+                        id: t.id,
+                        name: t.name.clone(),
+                    });
+                    self.save_meta();
+                }
+                _ => {}
+            }
+            let enough = ratio > 0.0 && t.total > 0 && t.uploaded as f64 >= ratio * t.total as f64;
+            if t.state == State::Seeding
+                && enough
+                && let Err(e) = self.pause(t.id).await
+            {
+                tracing::warn!("cannot stop seeding {}: {e:#}", t.name);
+            }
+        }
+        events
+    }
+
+    pub fn save_meta(&self) {
+        let copy = self.meta.lock().clone();
+        if let Err(e) = settings::save(&self.data_dir.join("torrents.json"), &copy) {
+            tracing::error!("cannot save torrents.json: {e}");
+        }
+    }
+
+    pub async fn stop(&self) {
+        self.snapshot(); // takes the last upload counters
+        self.save_meta();
+        self.session.stop().await;
+    }
+}
+
+fn limits(s: &Settings) -> LimitsConfig {
+    let (down, up) = s.effective_limits();
+    LimitsConfig {
+        download_bps: NonZeroU32::new(down),
+        upload_bps: NonZeroU32::new(up),
+    }
+}
+
+/// Some systems have IPv6 switched off entirely, and then even opening a socket fails.
+pub fn has_ipv6() -> bool {
+    std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn slashes(p: &Path) -> String {
+    p.iter()
+        .map(|c| c.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The engine formats errors with a backtrace after the first line.
+fn first_line(e: &str) -> String {
+    e.lines().next().unwrap_or_default().to_owned()
+}
+
+fn magnet(h: &ManagedTorrent) -> String {
+    let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+    let mut m = format!("magnet:?xt=urn:btih:{}", h.info_hash().as_string());
+    if let Some(n) = h.name() {
+        m += &format!("&dn={}", enc(&n));
+    }
+    let mut trackers: Vec<_> = h.shared().trackers.iter().map(|t| t.as_str()).collect();
+    trackers.sort();
+    for t in trackers {
+        m += &format!("&tr={}", enc(t));
+    }
+    m
+}
+
+#[derive(Debug, PartialEq)]
+enum Source {
+    Url(String),
+    File(PathBuf),
+}
+
+fn classify(raw: &str) -> anyhow::Result<Source> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://")
+    {
+        return Ok(Source::Url(s.to_owned()));
+    }
+    if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Source::Url(format!("magnet:?xt=urn:btih:{s}")));
+    }
+    let path = PathBuf::from(s);
+    if path.is_absolute() {
+        return Ok(Source::File(path));
+    }
+    bail!("not a magnet link, web link or .torrent file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_sources() {
+        let hash = "a".repeat(40);
+        assert_eq!(
+            classify(&format!(" {hash}\n")).unwrap(),
+            Source::Url(format!("magnet:?xt=urn:btih:{hash}"))
+        );
+        assert!(matches!(
+            classify("MAGNET:?xt=urn:btih:x").unwrap(),
+            Source::Url(_)
+        ));
+        assert!(matches!(
+            classify("https://a.b/c.torrent").unwrap(),
+            Source::Url(_)
+        ));
+        let abs = std::env::temp_dir().join("x.torrent");
+        assert_eq!(classify(abs.to_str().unwrap()).unwrap(), Source::File(abs));
+        assert!(classify("just text").is_err());
+        assert!(classify("-").is_err());
+        assert!(classify("").is_err());
+    }
+}

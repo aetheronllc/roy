@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: macos-latest
+            args: --target universal-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          # The oldest Ubuntu with WebKitGTK 4.1, so the packages run on more systems.
+          - os: ubuntu-22.04
+          - os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Roy ${{ github.ref_name }}
+          releaseBody: |
+            **Windows**: `-setup.exe` installs for the current user, `-portable.exe` runs as is. SmartScreen may warn because the program is not signed: More info, Run anyway.
+            **macOS** 11+: open the `.dmg` (Intel and Apple silicon) and drag Roy to Applications. The app is not notarized: after the first launch is blocked, allow it in System Settings, Privacy & Security, Open Anyway.
+            **Linux**: `.deb`, `.rpm` or `.AppImage`, for x86-64 and ARM64.
+          releaseDraft: false
+          args: ${{ matrix.args }}
+      - name: Portable Windows build
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="Roy_${GITHUB_REF_NAME#v}_x64-portable.exe"
+          cp src-tauri/target/release/roy.exe "$name"
+          gh release upload "$GITHUB_REF_NAME" "$name" --clobber

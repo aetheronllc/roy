@@ -1,0 +1,99 @@
+<div align="center">
+<img src="assets/icon.svg" width="112" alt="">
+
+# Roy
+
+A light, free torrent client for Windows, macOS and Linux.
+
+[Download](https://github.com/bandalero18/roy/releases/latest) | [Русский](README.ru.md)
+</div>
+
+![Roy downloading three torrents, with the traffic of each one drawn in its own colour](docs/dark.png)
+
+*Roy* (рой) is Russian for *swarm*, which is what BitTorrent calls the people sharing a file.
+
+## What is different
+
+**Every torrent has its own colour.** The river at the top shows which one is using your
+connection, the ribbon in each row shows the pieces that have really arrived, and both light up
+as new ones land.
+
+**It stays small.** A few megabytes to download: written in Rust, and it uses the web view your
+system already has instead of bringing a browser along. When the window is hidden it stops
+drawing altogether.
+
+**It stays out of the way.** No ads, no accounts, no telemetry.
+
+## What it does
+
+- Magnet links, `.torrent` files, web links. Drop them on the window or paste anywhere in it
+- Pick files before the download starts, or change your mind later
+- Watch video while it downloads, in the player you already use
+- Slow mode: one click to leave the connection to others, with limits you choose
+- DHT, UDP and HTTP trackers, µTP, UPnP, local peers
+- Keeps going in the tray, tells you when a download is done, can stop seeding at a ratio
+- Light and dark themes. English, Russian, Uzbek
+
+![The side panel with a map of pieces and a list of files, light theme](docs/light.png)
+
+## Install
+
+| System | File |
+| --- | --- |
+| Windows 10 and 11 | `-setup.exe`, or `-portable.exe` to run without installing |
+| macOS 11 and later | `.dmg`, for Intel and Apple silicon |
+| Linux | `.deb`, `.rpm` or `.AppImage`, x86-64 and ARM64 |
+
+The builds are not signed with a paid certificate, so the system asks once:
+
+- **Windows**: in the SmartScreen window choose *More info*, then *Run anyway*.
+- **macOS**: after the first launch is blocked, open System Settings, *Privacy & Security*, and
+  choose *Open Anyway*.
+
+## Keys
+
+| | |
+| --- | --- |
+| Ctrl+V | Add the link from the clipboard |
+| Ctrl+N, Ctrl+O | Add a link, open a file |
+| Ctrl+F | Find in the list |
+| Ctrl+A, Ctrl+click, Shift+click | Select several |
+| Space | Pause or resume |
+| Delete | Remove |
+| Double click | Open the folder |
+
+On a Mac use ⌘ instead of Ctrl.
+
+## Build it yourself
+
+You need Rust 1.95+, Node 22+ and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your system.
+
+```sh
+npm install
+npm run tauri dev      # run
+npm run tauri build    # make packages
+npm run dev            # only the interface, in a browser, with a pretend engine
+cd src-tauri && cargo test
+```
+
+The tests start a seeder and a tracker on localhost and download from them for real.
+`cargo run --example local_swarm` gives you the same swarm to play with.
+
+| Where | What |
+| --- | --- |
+| `src-tauri/src/engine.rs` | Everything about torrents, without a word about windows |
+| `src-tauri/src/stream.rs` | Local server that feeds a file to a player while it downloads |
+| `src-tauri/src/app.rs` | Window, tray, notifications, commands for the interface |
+| `src/` | The interface: Svelte and canvas |
+
+## Thanks
+
+The BitTorrent engine is [librqbit](https://github.com/ikatson/rqbit) by Igor Katson. The window
+is [Tauri](https://tauri.app). The typefaces are Golos Text and Sofia Sans, under the SIL Open
+Font License.
+
+Roy does not search for or host anything. What you download and share with it is up to you and
+the laws where you live.
+
+[MIT](LICENSE)
