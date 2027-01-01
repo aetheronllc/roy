@@ -62,15 +62,24 @@ jobs:
           sleep 1
           openbox > /dev/null 2>&1 &
           dbus-run-session -- npm run e2e
+      # The driver has to be of the same version as the WebView2 on this machine.
+      - name: WebDriver for WebView2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id").pv
+          "WebView2 $version"
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile driver.zip
+          Expand-Archive driver.zip "$env:RUNNER_TEMP\edgedriver"
+          Remove-Item driver.zip
+          & "$env:RUNNER_TEMP\edgedriver\msedgedriver.exe" --version
+          "NATIVE_DRIVER=$env:RUNNER_TEMP\edgedriver\msedgedriver.exe" >> $env:GITHUB_ENV
       - name: End-to-end tests on Windows
         if: runner.os == 'Windows'
         shell: bash
-        env:
-          NATIVE_DRIVER: ${{ runner.temp }}\msedgedriver.exe
         run: |
           cargo install tauri-driver --locked
-          cp "$EDGEWEBDRIVER/msedgedriver.exe" "$(cygpath -u "$NATIVE_DRIVER")"
-          "$(cygpath -u "$NATIVE_DRIVER")" --version
           npm run e2e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
