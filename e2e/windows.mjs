@@ -68,11 +68,17 @@ const steps = {
   'side panel: open folder': async () => {
     await download()
     await button('Open folder')
-    await opens('Загрузки')
+    await opens('Загрузки/Demo')
   },
   'menu: open folder': async () => {
     await menu('Open folder')
-    await opens('Загрузки')
+    await opens('Загрузки/Demo')
+  },
+  'menu: copy the link': async () => {
+    await menu('Copy magnet link')
+    await page.getByText('Magnet link copied').waitFor()
+    const copied = execFileSync('powershell', ['-NoProfile', '-Command', 'Get-Clipboard'], { encoding: 'utf8' })
+    assert.match(copied, /^magnet:\?xt=urn:btih:[0-9a-f]{40}/)
   },
   'menu: pause and seed': async () => {
     await menu('Stop seeding')

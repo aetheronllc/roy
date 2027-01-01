@@ -171,6 +171,7 @@ export const demo: Api = {
   selectFiles: async (id, files) => find(id).files.forEach((f) => (f.included = files.includes(f.id))),
   setSettings: async (s) => void (settings = s),
   reveal: async () => {},
+  copyText: async (text) => navigator.clipboard.writeText(text),
   openFile: async () => {},
   streamUrl: async () => 'http://127.0.0.1:50000/demo',
   setLabels: async () => {},

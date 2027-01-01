@@ -167,7 +167,7 @@ class Store {
   }
 
   async copy(text: string, done: string) {
-    await navigator.clipboard.writeText(text).then(
+    await api.copyText(text).then(
       () => this.say(done),
       (e) => this.say(`${this.t.failed}: ${e}`, true),
     )

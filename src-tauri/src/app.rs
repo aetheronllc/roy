@@ -17,6 +17,7 @@ use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -272,7 +273,22 @@ async fn set_settings(app: State<'_, App>, settings: Settings) -> Res<()> {
 #[tauri::command]
 async fn reveal(handle: AppHandle, app: State<'_, App>, id: usize) -> Res<()> {
     let path = app.engine().await?.location(id).map_err(text)?;
+    if !path.exists() {
+        return Err("the files are no longer there".into());
+    }
+    if path.is_dir() && plain_folder(&path) {
+        return handle
+            .opener()
+            .open_path(path.to_string_lossy(), None::<&str>)
+            .map_err(text);
+    }
     show_in_folder(&handle, &path)
+}
+
+/// Through the system: web views refuse to copy unless it happens right on a click.
+#[tauri::command]
+fn copy_text(handle: AppHandle, text: String) -> Res<()> {
+    handle.clipboard().write_text(text).map_err(self::text)
 }
 
 /// Opens a finished file, or plays one that is still downloading.
@@ -346,6 +362,13 @@ fn ready(window: WebviewWindow) -> Res<()> {
 
 fn show_in_folder(handle: &AppHandle, path: &Path) -> Res<()> {
     handle.opener().reveal_item_in_dir(path).map_err(text)
+}
+
+/// Whether opening this folder just shows what is in it. Torrents name their own folders, and
+/// "Film.app" is a program to macOS, while "Film.{...}" can be anything to Windows.
+fn plain_folder(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    !(cfg!(target_os = "macos") && name.contains('.')) && !name.contains('{')
 }
 
 /// Kinds of files that are only ever shown or played. Everything else, above all anything
@@ -585,6 +608,7 @@ pub fn run() {
         }))
         .plugin(stay_home())
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -627,6 +651,7 @@ pub fn run() {
             select_files,
             set_settings,
             reveal,
+            copy_text,
             open_file,
             stream_url,
             set_labels,
@@ -754,6 +779,18 @@ mod tests {
         for yes in ["film.mkv", "Song.FLAC", "book.pdf", "art.jpg", "a.b.srt"] {
             assert!(safe_to_open(Path::new(yes)), "{yes}");
         }
+    }
+
+    #[test]
+    fn folders_that_are_more_than_folders() {
+        assert!(plain_folder(Path::new("/d/Holiday")));
+        assert!(!plain_folder(Path::new(
+            "/d/Film.{21EC2020-3AEA-1069-A2DD-08002B30309D}"
+        )));
+        assert_eq!(
+            plain_folder(Path::new("/d/Film.app")),
+            !cfg!(target_os = "macos")
+        );
     }
 
     #[test]

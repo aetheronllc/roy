@@ -28,6 +28,7 @@ const tauri = {
   selectFiles: (id: number, files: number[]) => invoke<void>('select_files', { id, files }),
   setSettings: (settings: Settings) => invoke<void>('set_settings', { settings }),
   reveal: (id: number) => invoke<void>('reveal', { id }),
+  copyText: (text: string) => invoke<void>('copy_text', { text }),
   openFile: (id: number, file: number) => invoke<void>('open_file', { id, file }),
   streamUrl: (id: number, file: number) => invoke<string>('stream_url', { id, file }),
   setLabels: (labels: Labels) => invoke<void>('set_labels', { labels }),
