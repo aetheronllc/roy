@@ -35,7 +35,7 @@
     "targets": ["nsis", "dmg", "app", "deb", "rpm", "appimage"],
     "category": "Utility",
     "publisher": "AETHERON",
-    "homepage": "https://github.com/bandalero18/roy",
+    "homepage": "https://github.com/aetheronllc/roy",
     "shortDescription": "A light, free torrent client",
     "license": "MIT",
     "licenseFile": "../LICENSE",

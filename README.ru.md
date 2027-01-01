@@ -5,7 +5,7 @@
 
 Лёгкий бесплатный торрент-клиент для Windows, macOS и Linux.
 
-[Скачать](https://github.com/bandalero18/roy/releases/latest) | [English](README.md)
+[Скачать](https://github.com/aetheronllc/roy/releases/latest) | [English](README.md)
 </div>
 
 ![Roy скачивает три торрента, трафик каждого нарисован своим цветом](docs/dark.png)

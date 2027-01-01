@@ -5,7 +5,7 @@
 
 A light, free torrent client for Windows, macOS and Linux.
 
-[Download](https://github.com/bandalero18/roy/releases/latest) | [Русский](README.ru.md)
+[Download](https://github.com/aetheronllc/roy/releases/latest) | [Русский](README.ru.md)
 </div>
 
 ![Roy downloading three torrents, with the traffic of each one drawn in its own colour](docs/dark.png)
