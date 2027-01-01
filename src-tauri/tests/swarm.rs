@@ -47,6 +47,11 @@ struct Swarm {
 impl Swarm {
     /// Seeds "Album" with the given files.
     async fn new(files: &[(&str, Vec<u8>)]) -> Self {
+        // RUST_LOG=librqbit=debug explains a failure.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let dir = tempfile::tempdir().unwrap();
         let content = dir.path().join("seed").join("Album");
         for (name, data) in files {
