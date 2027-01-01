@@ -21,6 +21,12 @@
   let chosen = $state.raw<Set<number>>(new Set())
   let folder = $state(store.settings?.folder ?? '')
 
+  let free = $state<number | null>(null)
+  $effect(() => {
+    const to = folder
+    api.freeSpace(to).then((n) => to === folder && (free = n), () => (free = null))
+  })
+
   let existing = $state(0)
   $effect(() => {
     const [p, to] = [found, folder]
@@ -138,11 +144,12 @@
     <div class="to">
       <Icon name="folder" />
       <div class="path">
-        <div class="hint">{t.saveTo}</div>
+        <div class="hint num">{t.saveTo}{#if free !== null}<span>{t.free(size(free))}</span>{/if}</div>
         <div class="cut" title={folder}>{folder}</div>
       </div>
       <button class="btn" onclick={change}>{t.change}</button>
     </div>
+    {#if free !== null && picked > free}<p class="warn" role="status">{t.noSpace(size(picked), size(free))}</p>{/if}
     {#if existing}<p class="warn" role="status">{t.conflict(existing)}</p>{/if}
     <div class="bar">
       <span>{t.files(found.files.length)}</span>
@@ -239,6 +246,9 @@
   .path {
     flex: 1;
     min-width: 0;
+  }
+  .hint span {
+    margin-left: 14px;
   }
   .hint {
     font-size: 13px;

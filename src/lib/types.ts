@@ -17,6 +17,8 @@ export interface Torrent {
   folder: string
   addedAt: number
   finishedAt: number | null
+  /** The user's own files: Roy only reads them. */
+  shared: boolean
   /** Base64, one byte per cell: 0..254 share of pieces we have, 255 not wanted. */
   map: string | null
 }
@@ -25,6 +27,7 @@ export interface Snapshot {
   torrents: Torrent[]
   down: number
   up: number
+  slow: boolean
 }
 
 export interface FileRow {
@@ -67,11 +70,16 @@ export interface Settings {
   slow: boolean
   slowDown: number
   slowUp: number
+  slowAuto: boolean
+  /** Minutes since midnight. */
+  slowFrom: number
+  slowTo: number
   seedRatio: number
   port: number
   upnp: boolean
   keepInTray: boolean
   notify: boolean
+  checkUpdates: boolean
   theme: 'system' | 'light' | 'dark'
   lang: string
 }

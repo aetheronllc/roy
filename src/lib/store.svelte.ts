@@ -29,8 +29,13 @@ class Store {
   adding = $state.raw<string[] | null>(null)
   removing = $state.raw<number[] | null>(null)
   settingsOpen = $state(false)
+  /** The "share" sheet. Null: closed; empty: asking what to share. */
+  sharing = $state<string | null>(null)
+  newVersion = $state<string | null>(null)
   toast = $state.raw<{ text: string; bad: boolean } | null>(null)
   systemDark = $state(matchMedia('(prefers-color-scheme: dark)').matches)
+
+  private saving = 0
 
   /** Not reactive: the river redraws itself every frame anyway. */
   samples: Sample[] = []
@@ -71,6 +76,9 @@ class Store {
     }
     this.etas = etas
     this.torrents = s.torrents
+    // The clock may have switched slow mode. While a change of ours is on its way, ours wins.
+    if (this.settings && !this.saving && this.settings.slow !== s.slow)
+      this.settings = { ...this.settings, slow: s.slow }
     this.down = s.down
     this.up = s.up
     const pick = (k: 'down' | 'up') =>
@@ -111,16 +119,27 @@ class Store {
     if (!this.settings) return
     const old = this.settings
     this.settings = { ...old, ...patch }
+    this.saving++
     try {
       await api.setSettings(this.settings)
     } catch (e) {
       this.settings = old
       this.say(`${this.t.failed}: ${this.explain(e)}`, true)
     }
+    this.saving--
   }
 
   open(sources: string[]) {
     if (sources.length) this.adding = [...(this.adding ?? []), ...sources]
+  }
+
+  /** Torrents are added, anything else is shared. */
+  drop(paths: string[]) {
+    const torrents = paths.filter(isTorrent)
+    const rest = paths.filter((p) => !isTorrent(p))
+    if (torrents.length) this.open(torrents)
+    else if (rest.length === 1) this.sharing = rest[0]!
+    else this.say(this.t.shareOne, true)
   }
 
   async pickFiles() {
@@ -154,6 +173,8 @@ class Store {
     )
   }
 }
+
+export const isTorrent = (path: string) => /\.torrent$/i.test(path)
 
 export const running = (t: Torrent) =>
   t.state === 'downloading' || t.state === 'seeding' || t.state === 'checking'

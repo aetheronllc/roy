@@ -14,6 +14,7 @@ use librqbit::{
     create_torrent, spawn_utils::BlockingSpawner,
 };
 use roy_lib::engine::{Engine, EngineOptions, Event, Snapshot, State, Torrent, has_ipv6};
+use roy_lib::settings::Settings;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,6 +48,11 @@ struct Swarm {
 impl Swarm {
     /// Seeds "Album" with the given files.
     async fn new(files: &[(&str, Vec<u8>)]) -> Self {
+        Self::with_drops(files, 0).await
+    }
+
+    /// The same, but the first few connections to the seeder are cut off.
+    async fn with_drops(files: &[(&str, Vec<u8>)], mut drops: usize) -> Self {
         // RUST_LOG=librqbit=debug explains a failure.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -76,7 +82,23 @@ impl Swarm {
         )
         .await
         .unwrap();
-        let port = seeder.listen_addr().unwrap().port();
+        let mut port = seeder.listen_addr().unwrap().port();
+        if drops > 0 {
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let behind = std::mem::replace(&mut port, front.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                while let Ok((mut a, _)) = front.accept().await {
+                    if drops > 0 {
+                        drops -= 1;
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        let mut b = tokio::net::TcpStream::connect(("127.0.0.1", behind)).await?;
+                        tokio::io::copy_bidirectional(&mut a, &mut b).await
+                    });
+                }
+            });
+        }
 
         // The smallest tracker that works: always answers "the seeder".
         let mut answer = b"d8:intervali60e5:peers6:\x7f\x00\x00\x01".to_vec();
@@ -281,6 +303,167 @@ async fn magnet_with_chosen_files() {
     })
     .await;
     assert_eq!(read(s.downloads().join("Album/c.bin")), noise(MB, 5));
+}
+
+/// One Roy shares a folder, another gets it. The original is never touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn shares_own_files() {
+    let s = Swarm::new(&[("unused", noise(10, 1))]).await;
+    let mine = s.dir.path().join("Отпуск 2026");
+    std::fs::create_dir_all(mine.join("видео")).unwrap();
+    // Exactly two pieces, then an empty file at the very end: both are easy to get wrong.
+    let video = noise(128 * 1024, 11);
+    std::fs::write(mine.join("видео/море.mp4"), &video).unwrap();
+    std::fs::write(mine.join("я.txt"), "").unwrap();
+    std::fs::write(mine.join("Thumbs.db"), "junk").unwrap();
+
+    let a = s.engine().await;
+    let id = a.share(mine.clone(), Default::default()).await.unwrap();
+    let (t, _) = wait(&a, "sharing", |t| t.state == State::Seeding).await;
+    assert!(t.shared && t.name == "Отпуск 2026" && t.have == video.len() as u64);
+    assert_eq!(
+        a.share(mine.clone(), Default::default()).await.unwrap(),
+        id,
+        "not twice"
+    );
+    assert_eq!(a.details(id).unwrap().files.len(), 2, "no junk");
+
+    // The receiver learns the address from a tracker in the link.
+    let port = a.listen_port().unwrap();
+    let mut answer = b"d8:intervali60e5:peers6:\x7f\x00\x00\x01".to_vec();
+    answer.extend_from_slice(&port.to_be_bytes());
+    answer.push(b'e');
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!(
+        "{}&tr=http://{}/a",
+        a.details(id).unwrap().magnet,
+        l.local_addr().unwrap()
+    );
+    let app = Router::new().route("/a", get(move || async move { answer }));
+    tokio::spawn(async move { axum::serve(l, app).await });
+    let b = Engine::start(EngineOptions {
+        data_dir: s.dir.path().join("data-b"),
+        default_folder: s.dir.path().join("b"),
+        public_network: false,
+    })
+    .await
+    .unwrap();
+    let p = b.preview(&link).await.unwrap();
+    b.add(&p.hash, &s.dir.path().join("b"), None, false)
+        .await
+        .unwrap();
+    wait(&b, "the copy", |t| t.state == State::Seeding).await;
+    assert_eq!(
+        read(s.dir.path().join("b/Отпуск 2026/видео/море.mp4")),
+        video
+    );
+    b.stop().await;
+
+    // Roy refuses to delete what is not its own.
+    assert!(a.remove(id, true).await.is_err());
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_original_is_left_alone() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 12))]).await;
+    let mine = s.dir.path().join("mine/Album");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("a.bin"), noise(MB, 12)).unwrap();
+    let e = s.engine().await;
+    let id = e.share(mine.clone(), Default::default()).await.unwrap();
+    wait(&e, "sharing", |t| t.state == State::Seeding).await;
+    e.stop().await;
+    drop(e);
+
+    // Shorter than before: an ordinary download would be stretched back to its full size.
+    let edited = [noise(MB - 100, 12), vec![0; 50]].concat();
+    std::fs::write(mine.join("a.bin"), &edited).unwrap();
+    // Without the saved bitmap the engine checks the files again.
+    for f in std::fs::read_dir(s.dir.path().join("data/session")).unwrap() {
+        let f = f.unwrap().path();
+        if f.extension().is_some_and(|x| x == "bitv") {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    let e = s.engine().await;
+    let (t, _) = wait(&e, "the warning", |t| t.state == State::Error).await;
+    assert!(t.error.unwrap().contains("share them again"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        read(mine.join("a.bin")),
+        edited,
+        "an edited original stays as it is"
+    );
+    e.remove(id, false).await.unwrap();
+    assert!(mine.join("a.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_mode_follows_the_clock() {
+    let s = Swarm::new(&[("a", noise(10, 1))]).await;
+    let e = s.engine().await;
+    let slow = || e.snapshot().slow;
+    e.follow_clock(600);
+    assert!(!slow(), "no schedule yet");
+    let set = Settings {
+        slow_auto: true,
+        slow_from: 540,
+        slow_to: 1080,
+        ..e.settings()
+    };
+    e.set_settings(set).unwrap();
+    e.follow_clock(600);
+    assert!(slow());
+    // By hand in between, until the next border.
+    e.set_settings(Settings {
+        slow: false,
+        ..e.settings()
+    })
+    .unwrap();
+    e.follow_clock(601);
+    assert!(!slow());
+    e.follow_clock(1080);
+    assert!(!slow());
+    e.follow_clock(540);
+    assert!(slow());
+    e.set_settings(Settings {
+        slow_auto: false,
+        ..e.settings()
+    })
+    .unwrap();
+    e.follow_clock(700);
+    assert!(!slow());
+    // Switched on by hand and no schedule: nobody interferes.
+    e.set_settings(Settings {
+        slow: true,
+        ..e.settings()
+    })
+    .unwrap();
+    e.follow_clock(1300);
+    assert!(slow());
+}
+
+#[test]
+fn free_space_of_a_folder_to_be() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(Engine::free_space(&d.path().join("not/yet/there")).unwrap() > 0);
+}
+
+/// The only seeder hangs up at first. Waiting for the tracker would take a minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_survives_a_dropped_connection() {
+    let s = Swarm::with_drops(&[("a.bin", noise(MB, 9))], 2).await;
+    let e = s.engine().await;
+    let t0 = Instant::now();
+    let p = tokio::time::timeout(Duration::from_secs(40), e.preview(&s.magnet)).await;
+    assert_eq!(p.expect("still waiting").unwrap().files.len(), 1);
+    assert!(t0.elapsed() > Duration::from_secs(4), "nothing was dropped");
+
+    // A link that cannot work says so at once.
+    let t0 = Instant::now();
+    assert!(e.preview("magnet:?dn=nothing").await.is_err());
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test(flavor = "multi_thread")]

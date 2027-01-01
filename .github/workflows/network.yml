@@ -1,0 +1,32 @@
+name: Network
+
+# The only test that needs strangers on the internet, so a failure here may be their doing.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 1'
+  push:
+    branches: [main]
+    paths: ['src-tauri/tests/network.rs', '.github/workflows/network.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          mkdir -p dist && echo ok > dist/index.html
+      - run: cargo test --release --test network -- --ignored --nocapture
+        working-directory: src-tauri

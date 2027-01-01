@@ -26,6 +26,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, printable},
     settings::Settings,
+    share::Progress,
+    update,
 };
 
 type Res<T> = Result<T, String>;
@@ -41,6 +43,10 @@ struct App {
     opened: Mutex<Vec<String>>,
     /// Previews still waiting for peers, by source.
     previews: Mutex<HashMap<String, CancellationToken>>,
+    /// Files being read to share them.
+    sharing: Mutex<Option<Arc<Progress>>>,
+    /// A newer version, once one is known.
+    update: Mutex<Option<String>>,
     labels: Mutex<Labels>,
     has_tray: AtomicBool,
 }
@@ -177,6 +183,53 @@ async fn add(
 }
 
 #[tauri::command]
+async fn free_space(folder: PathBuf) -> Option<u64> {
+    Engine::free_space(&folder)
+}
+
+#[tauri::command]
+async fn share(app: State<'_, App>, path: PathBuf) -> Res<usize> {
+    let engine = app.engine().await?;
+    let progress = Arc::new(Progress::default());
+    if let Some(old) = app.sharing.lock().replace(progress.clone()) {
+        old.stop.store(true, Ordering::Relaxed);
+    }
+    engine.share(path, progress).await.map_err(text)
+}
+
+/// Bytes read and bytes to read.
+#[tauri::command]
+fn share_progress(app: State<'_, App>) -> (u64, u64) {
+    let g = app.sharing.lock();
+    g.as_ref().map_or((0, 0), |p| {
+        (
+            p.done.load(Ordering::Relaxed),
+            p.total.load(Ordering::Relaxed),
+        )
+    })
+}
+
+#[tauri::command]
+fn cancel_share(app: State<'_, App>) {
+    if let Some(p) = app.sharing.lock().take() {
+        p.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+fn new_version(app: State<'_, App>) -> Option<String> {
+    app.update.lock().clone()
+}
+
+#[tauri::command]
+fn open_release_page(handle: AppHandle) -> Res<()> {
+    handle
+        .opener()
+        .open_url(update::PAGE, None::<&str>)
+        .map_err(text)
+}
+
+#[tauri::command]
 async fn set_paused(app: State<'_, App>, id: usize, paused: bool) -> Res<()> {
     let e = app.engine().await?;
     if paused {
@@ -281,7 +334,12 @@ fn take_magnet_links(handle: AppHandle) -> Res<()> {
 
 #[tauri::command]
 fn ready(window: WebviewWindow) -> Res<()> {
-    window.show().and_then(|_| window.set_focus()).map_err(text)
+    window
+        .show()
+        .and_then(|_| window.set_focus())
+        .map_err(text)?;
+    tracing::info!("window shown"); // scripts/smoke.sh looks for this
+    Ok(())
 }
 
 // ---- helpers ----
@@ -458,6 +516,8 @@ async fn ticker(handle: AppHandle, engine: Arc<Engine>) {
         let visible = handle
             .get_webview_window("main")
             .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
+        let t = jiff::ZonedDateTime::now();
+        engine.follow_clock(t.hour() as u16 * 60 + t.minute() as u16);
         let snap = engine.snapshot();
         for Event::Finished { name, .. } in engine.tick(&snap).await {
             if engine.settings().notify {
@@ -478,6 +538,24 @@ async fn ticker(handle: AppHandle, engine: Arc<Engine>) {
             engine.save_meta();
         }
         tokio::time::sleep(Duration::from_millis(if visible { 500 } else { 3000 })).await;
+    }
+}
+
+/// Looks for a newer version soon after the start and then twice a day.
+async fn watch_updates(handle: AppHandle, engine: Arc<Engine>) {
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    loop {
+        if engine.settings().check_updates {
+            match update::check().await {
+                Ok(Some(v)) => {
+                    *handle.state::<App>().update.lock() = Some(v);
+                    let _ = handle.emit("update", ());
+                }
+                Ok(None) => {}
+                Err(e) => tracing::info!("no answer about updates: {e:#}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
     }
 }
 
@@ -522,6 +600,8 @@ pub fn run() {
             engine: rx,
             opened: Default::default(),
             previews: Default::default(),
+            sharing: Default::default(),
+            update: Default::default(),
             labels: Default::default(),
             has_tray: AtomicBool::new(false),
         })
@@ -534,6 +614,12 @@ pub fn run() {
             cancel_preview,
             forget_preview,
             conflicts,
+            free_space,
+            share,
+            share_progress,
+            cancel_share,
+            new_version,
+            open_release_page,
             add,
             set_paused,
             set_all_paused,
@@ -572,6 +658,7 @@ pub fn run() {
                 match Engine::start(opts).await {
                     Ok(engine) => {
                         let _ = tx.send(Some(Ok(engine.clone())));
+                        tokio::spawn(watch_updates(handle.clone(), engine.clone()));
                         ticker(handle, engine).await;
                     }
                     Err(e) => {

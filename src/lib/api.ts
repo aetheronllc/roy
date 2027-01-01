@@ -16,6 +16,12 @@ const tauri = {
   conflicts: (hash: string, folder: string) => invoke<number>('conflicts', { hash, folder }),
   add: (hash: string, folder: string, onlyFiles: number[] | null, paused: boolean) =>
     invoke<number>('add', { hash, folder, onlyFiles, paused }),
+  freeSpace: (folder: string) => invoke<number | null>('free_space', { folder }),
+  share: (path: string) => invoke<number>('share', { path }),
+  shareProgress: () => invoke<[number, number]>('share_progress'),
+  cancelShare: () => invoke<void>('cancel_share'),
+  newVersion: () => invoke<string | null>('new_version'),
+  openReleasePage: () => invoke<void>('open_release_page'),
   setPaused: (id: number, paused: boolean) => invoke<void>('set_paused', { id, paused }),
   setAllPaused: (paused: boolean) => invoke<void>('set_all_paused', { paused }),
   remove: (id: number, deleteFiles: boolean) => invoke<void>('remove', { id, deleteFiles }),
@@ -32,19 +38,21 @@ const tauri = {
   setTheme: (t: 'light' | 'dark' | null) => getCurrentWindow().setTheme(t),
   onTick: (f: (s: Snapshot) => void) => listen<Snapshot>('tick', (e) => f(e.payload)),
   onOpened: (f: () => void) => listen('opened', f),
+  onUpdate: (f: () => void) => listen('update', f),
   /** Files dragged from the desktop: hover state, then paths. */
-  onDrag: (hover: (over: boolean) => void, drop: (paths: string[]) => void) =>
+  onDrag: (hover: (paths: string[] | null) => void, drop: (paths: string[]) => void) =>
     getCurrentWebview().onDragDropEvent(({ payload: p }) => {
-      if (p.type === 'enter') hover(true)
-      else if (p.type === 'leave') hover(false)
+      if (p.type === 'enter') hover(p.paths)
+      else if (p.type === 'leave') hover(null)
       else if (p.type === 'drop') {
-        hover(false)
+        hover(null)
         drop(p.paths)
       }
     }),
   pickTorrents: async () =>
     (await open({ multiple: true, filters: [{ name: 'Torrent', extensions: ['torrent'] }] })) ?? [],
-  pickFolder: (start: string) => open({ directory: true, defaultPath: start }),
+  pickFile: () => open({}),
+  pickFolder: (start?: string) => open({ directory: true, defaultPath: start }),
 }
 
 export type Api = typeof tauri

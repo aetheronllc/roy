@@ -7,14 +7,17 @@ const BASE = 'http://127.0.0.1:4444'
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf'
 
 async function call(method, path, body) {
-  const r = await fetch(BASE + path, { method, body: body && JSON.stringify(body) })
+  const signal = AbortSignal.timeout(path === '/session' ? 120_000 : 40_000)
+  const r = await fetch(BASE + path, { method, body: body && JSON.stringify(body), signal })
   const { value } = await r.json()
   if (value?.error) throw new Error(`${value.error}: ${value.message}`)
   return value
 }
 
 export async function startDriver(env) {
-  const p = spawn('tauri-driver', [], { env: { ...process.env, ...env }, stdio: 'ignore' })
+  // Windows: the driver has to match the installed WebView2, so CI says where it is.
+  const args = process.env.NATIVE_DRIVER ? ['--native-driver', process.env.NATIVE_DRIVER] : []
+  const p = spawn('tauri-driver', args, { env: { ...process.env, ...env }, stdio: 'ignore' })
   for (let i = 0; i < 50; i++) {
     if (await fetch(`${BASE}/status`).then(() => true, () => false)) return p
     await sleep(100)
@@ -49,7 +52,7 @@ export class Roy {
       const v = await this.js(fn, ...args).catch(() => null)
       if (v) return v
     }
-    await this.shot(`failed-${Date.now()}`)
+    await this.shot(`failed-${Date.now()}`).catch(() => {})
     throw new Error(`waited for ${what}; the page says:\n${await this.text()}`)
   }
 

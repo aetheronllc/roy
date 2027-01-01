@@ -21,6 +21,12 @@
     return isFinite(n) && n > 0 ? n : 0
   }
 
+  const clock = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+  function minutes(e: Event & { currentTarget: HTMLInputElement }, old: number): number {
+    const [h, m] = e.currentTarget.value.split(':').map(Number)
+    return h === undefined || m === undefined || isNaN(h + m) ? old : h * 60 + m
+  }
+
   async function folder() {
     const f = await store.run(api.pickFolder(s.folder))
     if (f) store.save({ folder: f })
@@ -51,7 +57,7 @@
   </label>
 {/snippet}
 
-{#snippet check(label: string, key: 'keepInTray' | 'notify' | 'upnp')}
+{#snippet check(label: string, key: 'keepInTray' | 'notify' | 'upnp' | 'slowAuto' | 'checkUpdates')}
   <label>
     <span>{label}</span>
     <input type="checkbox" checked={s[key]} onchange={(e) => store.save({ [key]: e.currentTarget.checked })} />
@@ -72,10 +78,22 @@
   {@render limit(t.setUp, 'upLimit')}
   {@render limit(t.setSlowDown, 'slowDown')}
   {@render limit(t.setSlowUp, 'slowUp')}
+  {@render check(t.setSlowAuto, 'slowAuto')}
+  {#if s.slowAuto}
+    <div class="set">
+      <span>{t.setSlowHours}</span>
+      <span class="unit">
+        <input class="field num" type="time" aria-label="{t.setSlowHours} 1" value={clock(s.slowFrom)} onchange={(e) => store.save({ slowFrom: minutes(e, s.slowFrom) })} />
+        –
+        <input class="field num" type="time" aria-label="{t.setSlowHours} 2" value={clock(s.slowTo)} onchange={(e) => store.save({ slowTo: minutes(e, s.slowTo) })} />
+      </span>
+    </div>
+  {/if}
 
   <h3>{t.hBehaviour}</h3>
   {@render check(t.setTray, 'keepInTray')}
   {@render check(t.setNotify, 'notify')}
+  {@render check(t.setUpdates, 'checkUpdates')}
   <label>
     <span>{t.setRatio}</span>
     <input

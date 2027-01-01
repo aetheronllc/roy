@@ -42,7 +42,7 @@ function fake(name: string, total: number, done: number, state: State, base = 0,
       id: nextId++, hash: hex(), name, state, error: null, total, have: Math.round(total * done),
       uploaded: whole ? Math.round(total * (0.4 + rnd() * 3)) : Math.round(total * done * 0.12),
       down: 0, up: 0, peers: 0, folder: 'D:\\Загрузки', addedAt: 1798800000 - nextId * 47000,
-      finishedAt: whole ? 1798800000 : null, map: null,
+      finishedAt: whole ? 1798800000 : null, shared: false, map: null,
     },
   }
 }
@@ -107,19 +107,20 @@ function advance(time: number, dt: number) {
 
 const snap = (): Snapshot => {
   const torrents = fakes.map((f) => ({ ...f.t }))
-  return { torrents, down: torrents.reduce((s, t) => s + t.down, 0), up: torrents.reduce((s, t) => s + t.up, 0) }
+  return { torrents, down: torrents.reduce((s, t) => s + t.down, 0), up: torrents.reduce((s, t) => s + t.up, 0), slow: settings.slow }
 }
 const find = (id: number) => fakes.find((f) => f.t.id === id)!
 
 let settings: Settings = {
-  folder: 'D:\\Загрузки', downLimit: 0, upLimit: 5 * MB, slow: false, slowDown: MB, slowUp: 128 * 1024,
-  seedRatio: 2, port: 0, upnp: true, keepInTray: true, notify: true,
+  folder: 'D:\\Загрузки', downLimit: 0, upLimit: 5 * MB, slow: false, slowDown: MB, slowUp: 128 * 1024, slowAuto: query.has('auto'), slowFrom: 540, slowTo: 1080,
+  seedRatio: 2, port: 0, upnp: true, keepInTray: true, notify: true, checkUpdates: true,
   theme: (query.get('theme') ?? 'system') as Settings['theme'], lang: query.get('lang') ?? '',
 }
 let clock = 0
+let shared = 0
 
 export const demo: Api = {
-  boot: async () => ({ settings, version: '0.1.0', port: 51413, os: 'windows' }),
+  boot: async () => ({ settings, version: '0.2.0', port: 51413, os: 'windows' }),
   snapshot: async () => snap(),
   details: async (id): Promise<Details> => {
     const f = find(id)
@@ -147,6 +148,19 @@ export const demo: Api = {
     fakes.unshift(f)
     return f.t.id
   },
+  freeSpace: async () => (query.has('full') ? 3.1 : 212) * GB,
+  share: async (path) => {
+    for (shared = 0; shared < 1; shared += 0.04) await new Promise((r) => setTimeout(r, query.has('wait') && shared > 0.6 ? 1e9 : 60))
+    const f = fake(path.split(/[\\/]/).pop()!, 3.4 * GB, 1, 'seeding')
+    f.t.shared = true
+    f.t.uploaded = 0
+    fakes.unshift(f)
+    return f.t.id
+  },
+  shareProgress: async () => [shared * 3.4 * GB, 3.4 * GB],
+  cancelShare: async () => {},
+  newVersion: async () => '0.3.0',
+  openReleasePage: async () => {},
   setPaused: async (id, paused) => {
     const t = find(id).t
     const whole = t.have >= t.total
@@ -179,10 +193,15 @@ export const demo: Api = {
     return () => clearInterval(timer)
   },
   onOpened: async () => () => {},
+  onUpdate: async (f) => {
+    if (query.has('news')) setTimeout(f, 300)
+    return () => {}
+  },
   onDrag: async (hover) => {
-    addEventListener('dragenter', () => hover(true))
+    addEventListener('dragenter', () => hover(['film.torrent']))
     return () => {}
   },
   pickTorrents: async () => ['Sintel.torrent'],
-  pickFolder: async () => 'E:\\Фильмы',
+  pickFile: async () => 'E:\\Видео\\Свадьба.mp4',
+  pickFolder: async () => 'E:\\Отпуск 2026',
 }

@@ -19,6 +19,11 @@ pub struct Settings {
     pub slow: bool,
     pub slow_down: u32,
     pub slow_up: u32,
+    /// Turn slow mode on and off by the clock. Minutes since midnight, local time; a period
+    /// that ends before it starts goes on past midnight.
+    pub slow_auto: bool,
+    pub slow_from: u16,
+    pub slow_to: u16,
     /// Stop seeding once uploaded / size reaches this. 0 means never.
     pub seed_ratio: f64,
     /// 0 picks a free port on every start.
@@ -26,6 +31,7 @@ pub struct Settings {
     pub upnp: bool,
     pub keep_in_tray: bool,
     pub notify: bool,
+    pub check_updates: bool,
     /// "system" | "light" | "dark"
     pub theme: String,
     /// "" follows the system language.
@@ -41,11 +47,15 @@ impl Default for Settings {
             slow: false,
             slow_down: 1024 * 1024,
             slow_up: 128 * 1024,
+            slow_auto: false,
+            slow_from: 9 * 60,
+            slow_to: 18 * 60,
             seed_ratio: 0.0,
             port: 0,
             upnp: true,
             keep_in_tray: true,
             notify: true,
+            check_updates: true,
             theme: "system".into(),
             lang: String::new(),
         }
@@ -53,6 +63,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether the clock says slow, `minute` being minutes since midnight.
+    pub fn slow_at(&self, minute: u16) -> bool {
+        let (from, to) = (self.slow_from, self.slow_to);
+        if from <= to {
+            (from..to).contains(&minute)
+        } else {
+            minute >= from || minute < to
+        }
+    }
+
     /// The (download, upload) limits in force right now.
     pub fn effective_limits(&self) -> (u32, u32) {
         if self.slow {
@@ -70,6 +90,8 @@ pub struct Meta {
     /// Unix seconds.
     pub added_at: u64,
     pub finished_at: Option<u64>,
+    /// Set for the user's own files: the folder they are in. Never written to or deleted.
+    pub shared: Option<PathBuf>,
     /// Uploaded in earlier runs, before the engine's own counter restarted.
     pub uploaded_before: u64,
     /// The engine's counter when we last looked.
@@ -135,6 +157,24 @@ mod tests {
         assert_eq!(s.effective_limits(), (10, 20));
         s.slow = true;
         assert_eq!(s.effective_limits(), (1, 2));
+    }
+
+    #[test]
+    fn slow_hours() {
+        let at = |from, to, minute| {
+            Settings {
+                slow_from: from,
+                slow_to: to,
+                ..Default::default()
+            }
+            .slow_at(minute)
+        };
+        assert!(!at(540, 1080, 539) && at(540, 1080, 540));
+        assert!(at(540, 1080, 1079) && !at(540, 1080, 1080));
+        // Past midnight.
+        assert!(at(1380, 420, 1439) && at(1380, 420, 0) && at(1380, 420, 419));
+        assert!(!at(1380, 420, 420) && !at(1380, 420, 1379));
+        assert!(!at(600, 600, 600), "an empty period is never");
     }
 
     #[test]

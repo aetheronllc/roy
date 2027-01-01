@@ -1,11 +1,26 @@
 name: Release
 
+# Actions, Release, Run workflow:
+#   publish off: builds every package and tries them out; nothing is published
+#   publish on:  the same, then makes the release, named after the version in tauri.conf.json
+# Pushing a tag like v1.2.3 publishes too.
 on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release
+        type: boolean
+        default: false
   push:
     tags: ['v*']
+    branches: [main]
+    paths: ['.github/workflows/release.yml', 'src-tauri/tauri.conf.json']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 jobs:
   build:
@@ -14,12 +29,20 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            name: windows
+            bundles: nsis
           - os: macos-latest
+            name: macos
+            bundles: dmg
             args: --target universal-apple-darwin
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           # The oldest Ubuntu with WebKitGTK 4.1, so the packages run on more systems.
           - os: ubuntu-22.04
+            name: linux-x64
+            bundles: deb,rpm,appimage
           - os: ubuntu-22.04-arm
+            name: linux-arm64
+            bundles: deb,rpm,appimage
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -28,37 +51,65 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.targets }}
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils rpm xvfb openbox imagemagick dbus-x11
       - run: npm ci
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Roy ${{ github.ref_name }}
-          releaseBody: |
-            **Windows**: `-setup.exe` installs for the current user, `-portable.exe` runs as is. SmartScreen may warn because the program is not signed: More info, Run anyway.
-            **macOS** 11+: open the `.dmg` (Intel and Apple silicon) and drag Roy to Applications. The app is not notarized: after the first launch is blocked, allow it in System Settings, Privacy & Security, Open Anyway.
-            **Linux**: `.deb`, `.rpm` or `.AppImage`, for x86-64 and ARM64.
-          releaseDraft: false
-          args: ${{ matrix.args }}
-      - name: Portable Windows build
-        if: runner.os == 'Windows'
+      - run: npx tauri build --bundles ${{ matrix.bundles }} ${{ matrix.args }}
+      - name: Collect
         shell: bash
+        run: |
+          mkdir out
+          find src-tauri/target -path '*/release/bundle/*' -type f \
+            \( -name 'Roy*-setup.exe' -o -name 'Roy*.dmg' -o -name 'Roy*.deb' -o -name 'Roy*.rpm' -o -name 'Roy*.AppImage' \) -exec cp {} out/ \;
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            cp src-tauri/target/release/roy.exe "out/Roy_${version}_x64-portable.exe"
+          fi
+          ls -l out
+          [[ -n "$(ls out)" ]]
+      - name: Install it and see the window
+        shell: bash
+        run: bash scripts/try-package.sh out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: roy-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: installed-${{ matrix.name }}
+          path: smoke/*.png
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: inputs.publish || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: roy-*
+          merge-multiple: true
+          path: out
+      - name: Make the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          name="Roy_${GITHUB_REF_NAME#v}_x64-portable.exe"
-          cp src-tauri/target/release/roy.exe "$name"
-          gh release upload "$GITHUB_REF_NAME" "$name" --clobber
+          tag="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "The tag is $GITHUB_REF_NAME, but the version is $tag"; exit 1
+          fi
+          (cd out && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "$tag" out/* --target "$GITHUB_SHA" --title "Roy $tag" --notes-file docs/release.md

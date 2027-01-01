@@ -5,16 +5,42 @@ on:
 permissions:
   contents: read
 jobs:
-  mac:
-    runs-on: macos-latest
+  win:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-      - run: mkdir -p dist && echo x > dist/index.html
-      - run: |
-          for i in 1 2 3; do cargo test --test swarm magnet -- --nocapture || true; done
+      - run: npm ci
+      - run: cargo build --release --example local_swarm
         working-directory: src-tauri
-        env:
-          RUST_LOG: librqbit=debug,librqbit_tracker_comms=debug,librqbit_utp=info
+      - run: npx tauri build --no-bundle
+      # The driver has to be of the same version as the WebView2 on this machine.
+      - name: WebDriver for WebView2
+        shell: pwsh
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id").pv
+          "WebView2 $version"
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile driver.zip
+          Expand-Archive driver.zip "$env:RUNNER_TEMP\edgedriver"
+          Remove-Item driver.zip
+          & "$env:RUNNER_TEMP\edgedriver\msedgedriver.exe" --version
+          "NATIVE_DRIVER=$env:RUNNER_TEMP\edgedriver\msedgedriver.exe" >> $env:GITHUB_ENV
+      - name: End-to-end tests on Windows
+        shell: bash
+        run: |
+          cargo install tauri-driver --locked
+          # A Roy left over from the step above would take over from the one under test.
+          taskkill //F //T //IM roy.exe || true
+          taskkill //F //IM msedgewebview2.exe || true
+          npm run e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: screenshot-win
+          path: |
+            smoke/*.png
+            e2e/shots/*.png
+          if-no-files-found: ignore

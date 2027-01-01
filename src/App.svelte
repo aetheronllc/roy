@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { api } from './lib/api'
   import { speedParts } from './lib/format'
-  import { running, store, type Filter } from './lib/store.svelte'
+  import { isTorrent, running, store, type Filter } from './lib/store.svelte'
   import type { Torrent } from './lib/types'
   import AddSheet from './ui/AddSheet.svelte'
   import Icon from './ui/Icon.svelte'
@@ -13,16 +13,19 @@
   import River from './ui/River.svelte'
   import Row from './ui/Row.svelte'
   import SettingsSheet from './ui/SettingsSheet.svelte'
+  import ShareSheet from './ui/ShareSheet.svelte'
 
   const t = $derived(store.t)
   const mac = /Mac/.test(navigator.platform)
-  let dragging = $state(false)
+  let dragged = $state.raw<string[] | null>(null)
+  const dragging = $derived(!!dragged)
+  const dropText = $derived(dragged?.length && !dragged.some(isTorrent) ? t.dropShare : t.dropTitle)
   let menu = $state.raw<{ x: number; y: number; items: Torrent[] } | null>(null)
   let searchBox = $state<HTMLInputElement>()
   let list = $state<HTMLElement>()
   let anchor: number | null = null
 
-  const modal = $derived(!!store.adding || !!store.removing || store.settingsOpen)
+  const modal = $derived(!!store.adding || !!store.removing || store.settingsOpen || store.sharing !== null)
   const filters: Filter[] = ['all', 'active', 'seeding', 'stopped']
   const down = $derived(speedParts(store.down))
   const up = $derived(speedParts(store.up))
@@ -43,11 +46,8 @@
       await Promise.all([
         api.onTick((s) => store.take(s)),
         api.onOpened(opened),
-        api.onDrag((over) => (dragging = over && !modal), (paths) => {
-          const files = paths.filter((p) => /\.torrent$/i.test(p))
-          if (files.length) store.open(files)
-          else store.say(store.explain('not a magnet link, web link or .torrent file'), true)
-        }),
+        api.onUpdate(async () => (store.newVersion = await api.newVersion())),
+        api.onDrag((paths) => (dragged = modal ? null : paths), (paths) => !modal && store.drop(paths)),
       ])
       await opened()
     } catch (e) {
@@ -173,6 +173,9 @@
       </div>
     {/if}
     <div class="tools">
+      {#if store.newVersion}
+        <button class="btn news" onclick={() => store.run(api.openReleasePage())}>{t.update(store.newVersion)}</button>
+      {/if}
       <button
         class={['icon slow', { on: store.settings?.slow }]}
        
@@ -182,6 +185,9 @@
         onclick={() => store.save({ slow: !store.settings?.slow })}
       >
         <Icon name="moon" />{#if store.settings?.slow}<span>{t.slow}</span>{/if}
+      </button>
+      <button class="icon" aria-label={t.share} title={t.share} onclick={() => (store.sharing = '')}>
+        <Icon name="share" />
       </button>
       <button class="icon" aria-label={t.settings} title={t.settings} onclick={() => (store.settingsOpen = true)}>
         <Icon name="gear" />
@@ -193,7 +199,7 @@
   {#if store.torrents.length === 0}
     <main class="middle">
       <PieceArrow together={dragging} />
-      <h1>{dragging ? t.dropTitle : t.emptyTitle}</h1>
+      <h1>{dragging ? dropText : t.emptyTitle}</h1>
       <p class="soft">{t.emptyText(mac ? '⌘V' : 'Ctrl+V')}</p>
       <button class="btn" onclick={() => store.pickFiles()}>{t.emptyPick}</button>
     </main>
@@ -250,7 +256,7 @@
     {#if dragging}
       <div class="drop">
         <PieceArrow together size={200} />
-        <h1>{t.dropTitle}</h1>
+        <h1>{dropText}</h1>
       </div>
     {/if}
   {/if}
@@ -258,6 +264,7 @@
   {#if store.adding}<AddSheet />{/if}
   {#if store.removing}<RemoveSheet />{/if}
   {#if store.settingsOpen}<SettingsSheet />{/if}
+  {#if store.sharing !== null}<ShareSheet />{/if}
   {#if menu}<Menu {...menu} onclose={() => (menu = null)} />{/if}
 {/if}
 
@@ -330,6 +337,9 @@
   }
   .tools .btn {
     margin-left: 6px;
+  }
+  .tools .news {
+    margin: 0 6px 0 0;
   }
   .slow.on {
     display: flex;
