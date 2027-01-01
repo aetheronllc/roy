@@ -4,11 +4,12 @@
 //     npx tauri build --no-bundle      (last: cargo leaves a development build in its place)
 //     npm run e2e
 //
-// Needs tauri-driver and a WebDriver for the system web view. Works on Linux and Windows;
+// On Windows the app keeps its settings in the real AppData, which this would overwrite, so
+// there it runs only in CI. Needs tauri-driver and a WebDriver for the system web view. Works on Linux and Windows;
 // macOS has no driver for WKWebView.
 
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -26,13 +27,13 @@ const home = mkdtempSync(join(tmpdir(), 'roy-e2e-'))
 const downloads = join(home, 'Downloads')
 const data =
   process.platform === 'win32'
-    ? join(home, 'Roaming', 'uz.aetheron.roy')
+    ? join(process.env.APPDATA, 'uz.aetheron.roy')
     : join(home, 'data', 'uz.aetheron.roy')
 const swarmDir = join(home, 'swarm')
 const env = {
   HOME: home, XDG_DATA_HOME: join(home, 'data'), XDG_CONFIG_HOME: join(home, 'config'), XDG_CACHE_HOME: join(home, 'cache'),
-  APPDATA: join(home, 'Roaming'), LOCALAPPDATA: join(home, 'Local'),
 }
+if (process.platform === 'win32' && !process.env.CI) throw new Error('not on your own computer, see the top')
 const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
 
 let driver, swarm, web, webUrl, magnet, roy
@@ -59,6 +60,7 @@ async function addLink(link) {
 }
 
 before(async () => {
+  rmSync(data, { recursive: true, force: true })
   mkdirSync(downloads, { recursive: true })
   swarm = spawn(bin('examples/local_swarm'), [swarmDir, '120'])
   magnet = await new Promise((ok) => swarm.stdout.once('data', (d) => ok(String(d).trim())))
@@ -185,6 +187,81 @@ test('the same torrent is not added twice', async () => {
   await roy.key(KEYS.enter)
   await roy.until('the sheet to close', () => !document.querySelector('dialog'))
   assert.equal(await roy.js(() => document.querySelectorAll('[data-id]').length), 1)
+})
+
+/** Types a path into the system's own folder dialog. */
+async function pickInDialog(path) {
+  const x = (...a) => execFileSync('xdotool', a, { encoding: 'utf8' }).trim()
+  const open = () => {
+    try {
+      return x('search', '--onlyvisible', '--name', 'Select|Open|Choose').split('\n').pop()
+    } catch {
+      return '' // xdotool fails when it finds nothing
+    }
+  }
+  for (let i = 0; i < 50 && !open(); i++) await sleep(100)
+  // The dialog is still loading when it appears and may swallow keys, so look and try again.
+  for (let i = 0; i < 6 && open(); i++) {
+    x('windowactivate', '--sync', open())
+    await sleep(600)
+    x('key', 'ctrl+a')
+    x('type', '--delay', '20', path)
+    await sleep(400)
+    x('key', 'Delete') // what the dialog has completed on its own
+    x('key', 'Return')
+    await sleep(800)
+  }
+  assert.equal(open(), '', 'the dialog is closed')
+}
+
+test('sharing a folder gives a link and never deletes the originals', { skip: process.platform !== 'linux' }, async () => {
+  const mine = join(home, 'Holiday')
+  mkdirSync(join(mine, 'video'), { recursive: true })
+  writeFileSync(join(mine, 'video', 'sea.mp4'), 'x'.repeat(300_000))
+  await roy.click('Share files')
+  await roy.click('Folder')
+  await pickInDialog(mine)
+  await roy.sees('Ready to share')
+  const link = await roy.js(() => document.querySelector('.link-box').value)
+  assert.match(link, /^magnet:\?xt=urn:btih:[0-9a-f]{40}&dn=Holiday/)
+  await roy.shot('shared')
+  await roy.key(KEYS.esc)
+  await roy.sees('your files')
+  await roy.click('Remove')
+  await roy.sees('Your files stay where they are')
+  assert.ok(!(await roy.text()).includes('Delete files too'))
+  await roy.js(() => [...document.querySelectorAll('dialog footer button')].pop().click())
+  await roy.gone('your files')
+  assert.equal(readFileSync(join(mine, 'video', 'sea.mp4'), 'utf8').length, 300_000)
+})
+
+test('free space is shown before a download', async () => {
+  await addLink(`${webUrl}/xss.torrent`)
+  await roy.until('free space', () => /\d\s[GT]B free/.test(document.querySelector('dialog .hint')?.innerText ?? ''))
+  await roy.key(KEYS.esc)
+  await roy.until('the sheet to close', () => !document.querySelector('dialog'))
+})
+
+test('slow mode follows the clock', async () => {
+  await roy.click('Settings')
+  const set = (label, v) =>
+    roy.js((label, v) => {
+      const i = document.querySelector(`dialog input[aria-label="${label}"]`)
+      i.value = v
+      i.dispatchEvent(new Event('change', { bubbles: true }))
+    }, label, v)
+  const clock = (add) => new Date(Date.now() + add * 60_000).toTimeString().slice(0, 5)
+  await roy.js(() => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('on a schedule')).querySelector('input').click())
+  await roy.until('the hours', () => document.querySelector('dialog input[type=time]'))
+  await set('Hours 1', clock(-60))
+  await sleep(300)
+  await set('Hours 2', clock(60))
+  await roy.key(KEYS.esc)
+  await roy.until('slow mode', () => document.querySelector('.slow').getAttribute('aria-pressed') === 'true')
+  await roy.click('Settings')
+  await roy.js(() => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('on a schedule')).querySelector('input').click())
+  await roy.key(KEYS.esc)
+  await roy.until('full speed', () => document.querySelector('.slow').getAttribute('aria-pressed') === 'false')
 })
 
 test('filters, search and keyboard', async () => {

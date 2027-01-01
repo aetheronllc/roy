@@ -22,14 +22,17 @@ as new ones land.
 system already has instead of bringing a browser along. When the window is hidden it stops
 drawing altogether.
 
-**It stays out of the way.** No ads, no accounts, no telemetry.
+**It stays out of the way.** No ads, no accounts, no telemetry. Twice a day it asks GitHub whether
+there is a new version, and you can turn that off.
 
 ## What it does
 
 - Magnet links, `.torrent` files, web links. Drop them on the window or paste anywhere in it
 - Pick files before the download starts, or change your mind later
 - Watch video while it downloads, in the player you already use
-- Slow mode: one click to leave the connection to others, with limits you choose
+- Share your own files: drop a folder, get a link. Roy only reads them, never changes or deletes
+- Slow mode: one click to leave the connection to others, or by the clock, with limits you choose
+- Shows free space before a download, and says when it will not fit
 - DHT, UDP and HTTP trackers, µTP, UPnP, local peers
 - Keeps going in the tray, tells you when a download is done, can stop seeding at a ratio
 - Light and dark themes. English, Russian, Uzbek

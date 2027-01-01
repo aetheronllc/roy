@@ -63,9 +63,10 @@
     {/if}
     <div class="facts num">
       {#if item.error}
-        <span class="error cut" title={item.error}>{item.error}</span>
+        <span class="error cut" title={item.error}>{store.explain(item.error)}</span>
       {:else if whole}
         <span>{size(item.total)}</span>
+        {#if item.shared}<span>{t.yours}</span>{/if}
         {#if item.uploaded > 0}
           <span>{t.sent(size(item.uploaded))}</span>
           <span class="extra">{t.ratio(number(item.uploaded / Math.max(1, item.total), 2))}</span>

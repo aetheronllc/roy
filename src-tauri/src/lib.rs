@@ -6,4 +6,7 @@ pub mod app;
 pub mod engine;
 pub mod pieces;
 pub mod settings;
+pub mod share;
+pub mod storage;
 pub mod stream;
+pub mod update;

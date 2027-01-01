@@ -16,7 +16,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
     ListOnlyResponse, ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions,
     Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
-    dht::DhtPersistenceConfig, limits::LimitsConfig,
+    dht::DhtPersistenceConfig, limits::LimitsConfig, storage::StorageFactoryExt,
 };
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -26,6 +26,8 @@ use tokio::{io::AsyncReadExt, task::JoinSet};
 use crate::{
     pieces,
     settings::{self, MetaMap, Settings},
+    share::{self, Progress},
+    storage::{Factory, Shared},
     stream::StreamServer,
 };
 
@@ -65,6 +67,8 @@ pub struct Torrent {
     pub folder: PathBuf,
     pub added_at: u64,
     pub finished_at: Option<u64>,
+    /// Made from the user's own files, which Roy only reads.
+    pub shared: bool,
     /// Base64 of `pieces::cells`. None once everything is here.
     pub map: Option<String>,
 }
@@ -74,6 +78,8 @@ pub struct Snapshot {
     pub torrents: Vec<Torrent>,
     pub down: u64,
     pub up: u64,
+    /// Slow mode, which the clock may have switched.
+    pub slow: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -145,6 +151,9 @@ pub struct Engine {
     meta: Mutex<MetaMap>,
     /// Torrents the user is looking at in the "add" sheet, by info hash.
     pending: Mutex<HashMap<String, Pending>>,
+    shared: Shared,
+    /// What the clock said last time; None while the schedule is off.
+    scheduled: Mutex<Option<bool>>,
     /// Seen downloading in this run, so finishing them is news.
     in_progress: Mutex<HashSet<usize>>,
 }
@@ -165,6 +174,13 @@ impl Engine {
         if settings.folder.as_os_str().is_empty() {
             settings.folder = opts.default_folder;
         }
+
+        let meta: MetaMap = settings::load(&data_dir.join("torrents.json"));
+        let shared = Shared::default();
+        *shared.write() = meta
+            .iter()
+            .filter_map(|(h, m)| Some((h.clone(), m.shared.clone()?)))
+            .collect();
 
         let public = opts.public_network;
         let ipv4_only = !has_ipv6();
@@ -196,6 +212,12 @@ impl Engine {
                 }),
                 ..Default::default()
             }),
+            default_storage_factory: Some(
+                Factory {
+                    shared: shared.clone(),
+                }
+                .boxed(),
+            ),
             ratelimits: limits(&settings),
             ipv4_only,
             concurrent_init_limit: Some(2),
@@ -228,11 +250,13 @@ impl Engine {
             api: Api::new(session.clone(), None),
             session,
             streams,
-            meta: Mutex::new(settings::load(&data_dir.join("torrents.json"))),
+            meta: Mutex::new(meta),
             data_dir,
             session_folder,
             settings: RwLock::new(settings),
             pending: Default::default(),
+            shared,
+            scheduled: Default::default(),
             in_progress: Default::default(),
         }))
     }
@@ -427,6 +451,63 @@ impl Engine {
         }
     }
 
+    // ---- sharing ----
+
+    /// Makes a torrent of a file or folder of the user's and starts seeding it in place.
+    pub async fn share(&self, path: PathBuf, progress: Arc<Progress>) -> anyhow::Result<usize> {
+        let made = tokio::task::spawn_blocking(move || share::make(&path, &progress))
+            .await
+            .context("reading the files crashed")??;
+        let hash = read_torrent(&self.session, made.torrent.clone())
+            .await?
+            .info_hash
+            .as_string();
+        if let Some(id) = self.find(&hash) {
+            return Ok(id);
+        }
+        let folder = made
+            .folder
+            .to_str()
+            .context("unsupported folder name")?
+            .to_owned();
+        // On record before the engine opens anything, so that it opens for reading only.
+        self.shared
+            .write()
+            .insert(hash.clone(), made.folder.clone());
+        {
+            let mut g = self.meta.lock();
+            let m = g.entry(hash.clone()).or_default();
+            m.added_at = now();
+            m.shared = Some(made.folder);
+        }
+        self.save_meta();
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(folder),
+            ..Default::default()
+        };
+        match self
+            .session
+            .add_torrent(AddTorrent::from_bytes(made.torrent), Some(opts))
+            .await
+        {
+            Ok(AddTorrentResponse::Added(id, _) | AddTorrentResponse::AlreadyManaged(id, _)) => {
+                Ok(id)
+            }
+            Ok(AddTorrentResponse::ListOnly(_)) => bail!("unexpected answer from the engine"),
+            Err(e) => {
+                self.forget_meta(&hash);
+                Err(e)
+            }
+        }
+    }
+
+    fn forget_meta(&self, hash: &str) {
+        self.shared.write().remove(hash);
+        self.meta.lock().remove(hash);
+        self.save_meta();
+    }
+
     fn find(&self, hash: &str) -> Option<usize> {
         self.session.with_torrents(|it| {
             for (id, t) in it {
@@ -481,12 +562,14 @@ impl Engine {
 
     pub async fn remove(&self, id: usize, delete_files: bool) -> anyhow::Result<()> {
         let hash = self.handle(id)?.info_hash().as_string();
+        if delete_files && self.shared.read().contains_key(&hash) {
+            bail!("these are your own files, Roy does not delete them");
+        }
         self.session
             .delete(TorrentIdOrHash::Id(id), delete_files)
             .await?;
         self.in_progress.lock().remove(&id);
-        self.meta.lock().remove(&hash);
-        self.save_meta();
+        self.forget_meta(&hash);
         Ok(())
     }
 
@@ -500,6 +583,12 @@ impl Engine {
     }
 
     // ---- files on disk ----
+
+    /// Free bytes where `folder` is or will be. None when the system does not say.
+    pub fn free_space(folder: &Path) -> Option<u64> {
+        let there = folder.ancestors().find(|p| p.is_dir())?;
+        fs4::available_space(there).ok()
+    }
 
     /// The one thing to show in the file manager: the file itself, or the folder.
     pub fn location(&self, id: usize) -> anyhow::Result<PathBuf> {
@@ -558,6 +647,7 @@ impl Engine {
         Snapshot {
             down: torrents.iter().map(|t| t.down).sum(),
             up: torrents.iter().map(|t| t.up).sum(),
+            slow: self.settings.read().slow,
             torrents,
         }
     }
@@ -573,13 +663,24 @@ impl Engine {
             TorrentStatsState::Paused if s.finished => State::Done,
             TorrentStatsState::Paused => State::Paused,
         };
-        let (uploaded, added_at, finished_at) = {
+        let (uploaded, added_at, finished_at, shared) = {
             let mut g = self.meta.lock();
             let m = g.entry(hash.clone()).or_default();
             if s.finished && m.finished_at.is_none() {
                 m.finished_at = Some(now());
             }
-            (m.track_upload(s.uploaded_bytes), m.added_at, m.finished_at)
+            let uploaded = m.track_upload(s.uploaded_bytes);
+            (uploaded, m.added_at, m.finished_at, m.shared.is_some())
+        };
+        // There is nothing to download here: if pieces are missing, the originals changed.
+        let changed = shared && !s.finished && matches!(state, State::Downloading | State::Paused);
+        let (state, error) = if changed {
+            (
+                State::Error,
+                Some("the files were changed or moved, share them again".into()),
+            )
+        } else {
+            (state, s.error.map(|e| first_line(&e)))
         };
         let map = (!s.finished && matches!(state, State::Downloading | State::Paused))
             .then(|| self.cells(h, ROW_CELLS))
@@ -590,7 +691,7 @@ impl Engine {
             name: h.name().map_or_else(|| hash.clone(), |n| printable(&n)),
             hash,
             state,
-            error: s.error.map(|e| first_line(&e)),
+            error,
             have: s.progress_bytes,
             total: s.total_bytes,
             uploaded,
@@ -600,6 +701,7 @@ impl Engine {
             folder: h.output_folder().to_path_buf(),
             added_at,
             finished_at,
+            shared,
             map,
         }
     }
@@ -676,11 +778,38 @@ impl Engine {
 
     // ---- housekeeping ----
 
+    /// Follows the slow mode schedule, `minute` being minutes since midnight. It acts only when
+    /// a period starts or ends, so the user can still switch by hand in between.
+    pub fn follow_clock(&self, minute: u16) {
+        let mut s = self.settings();
+        let mut last = self.scheduled.lock();
+        let now = s.slow_auto.then(|| s.slow_at(minute));
+        if *last == now {
+            return;
+        }
+        // Switching the schedule off in the middle of a slow period ends it.
+        let slow = match (now, *last) {
+            (Some(slow), _) => slow,
+            (None, Some(true)) => false,
+            (None, _) => s.slow,
+        };
+        *last = now;
+        if s.slow != slow {
+            s.slow = slow;
+            if let Err(e) = self.set_settings(s) {
+                tracing::warn!("cannot switch slow mode: {e:#}");
+            }
+        }
+    }
+
     /// Call every second or so. Reports finished downloads and applies the seeding limit.
     pub async fn tick(&self, snap: &Snapshot) -> Vec<Event> {
         let mut events = Vec::new();
         let ratio = self.settings.read().seed_ratio;
         for t in &snap.torrents {
+            if t.shared && t.state == State::Error && self.pause(t.id).await.is_err() {
+                continue;
+            }
             match t.state {
                 State::Downloading => {
                     self.in_progress.lock().insert(t.id);

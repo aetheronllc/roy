@@ -15,7 +15,9 @@ async function call(method, path, body) {
 }
 
 export async function startDriver(env) {
-  const p = spawn('tauri-driver', [], { env: { ...process.env, ...env }, stdio: 'ignore' })
+  // Windows: the driver has to match the installed WebView2, so CI says where it is.
+  const args = process.env.NATIVE_DRIVER ? ['--native-driver', process.env.NATIVE_DRIVER] : []
+  const p = spawn('tauri-driver', args, { env: { ...process.env, ...env }, stdio: 'ignore' })
   for (let i = 0; i < 50; i++) {
     if (await fetch(`${BASE}/status`).then(() => true, () => false)) return p
     await sleep(100)
