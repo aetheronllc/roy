@@ -141,6 +141,7 @@ export const demo: Api = {
   },
   cancelPreview: async () => {},
   forgetPreview: async () => {},
+  conflicts: async () => (query.has('conflicts') ? 2 : 0),
   add: async (_h, _f, _o, paused) => {
     const f = fake('Sintel (2010) 4K', 5.2 * GB, 0, paused ? 'paused' : 'downloading', 9 * MB, [['Sintel.mkv', 1]])
     fakes.unshift(f)

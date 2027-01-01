@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot},
+    engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, printable},
     settings::Settings,
 };
 
@@ -128,12 +128,18 @@ async fn preview(app: State<'_, App>, source: String) -> Res<Preview> {
     if let Some(old) = app.previews.lock().insert(source.clone(), stop.clone()) {
         old.cancel();
     }
+    let wanted = source.clone();
+    // Its own task, so that even a crash on a strange torrent ends in an error message.
+    let mut job = tokio::spawn(async move { engine.preview(&wanted).await });
     tokio::select! {
-        r = engine.preview(&source) => {
+        r = &mut job => {
             app.previews.lock().remove(&source);
-            r.map_err(text)
+            r.map_err(|_| "this torrent is damaged".to_string())?.map_err(text)
         }
-        _ = stop.cancelled() => Err("cancelled".into()),
+        _ = stop.cancelled() => {
+            job.abort();
+            Err("cancelled".into())
+        }
     }
 }
 
@@ -148,6 +154,11 @@ fn cancel_preview(app: State<'_, App>, source: String) {
 async fn forget_preview(app: State<'_, App>, hash: String) -> Res<()> {
     app.engine().await?.forget_preview(&hash);
     Ok(())
+}
+
+#[tauri::command]
+async fn conflicts(app: State<'_, App>, hash: String, folder: PathBuf) -> Res<usize> {
+    Ok(app.engine().await?.conflicts(&hash, &folder))
 }
 
 #[tauri::command]
@@ -218,7 +229,7 @@ async fn open_file(handle: AppHandle, app: State<'_, App>, id: usize, file: usiz
     let (path, complete) = e.file(id, file).map_err(text)?;
     if complete {
         // A torrent comes from strangers: never launch a program from it on a click.
-        if runs_code(&path) {
+        if !safe_to_open(&path) {
             return show_in_folder(&handle, &path);
         }
         return handle
@@ -232,8 +243,7 @@ async fn open_file(handle: AppHandle, app: State<'_, App>, id: usize, file: usiz
     let dir = handle.path().app_cache_dir().map_err(text)?;
     std::fs::create_dir_all(&dir).map_err(text)?;
     let list = dir.join("play.m3u8");
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    std::fs::write(&list, format!("#EXTM3U\n#EXTINF:-1,{name}\n{url}\n")).map_err(text)?;
+    write_private(&list, &playlist(&path, &url)).map_err(text)?;
     handle
         .opener()
         .open_path(list.to_string_lossy(), None::<&str>)
@@ -280,17 +290,54 @@ fn show_in_folder(handle: &AppHandle, path: &Path) -> Res<()> {
     handle.opener().reveal_item_in_dir(path).map_err(text)
 }
 
-fn runs_code(path: &Path) -> bool {
-    const RISKY: &[&str] = &[
-        "app", "appimage", "apk", "bat", "chm", "cmd", "com", "command", "cpl", "deb", "desktop",
-        "dmg", "exe", "hta", "iso", "img", "jar", "js", "jse", "lnk", "msc", "msi", "msix", "pif",
-        "pkg", "ps1", "py", "reg", "rpm", "scr", "sh", "terminal", "url", "vbe", "vbs", "wsf",
-        "xll", "docm", "xlsm", "pptm", "run", "bin", "inf", "workflow", "webloc", "vhd", "vhdx",
+/// Kinds of files that are only ever shown or played. Everything else, above all anything
+/// that could run, opens as a folder. A list of dangerous kinds would never be complete.
+fn safe_to_open(path: &Path) -> bool {
+    const KINDS: &[&str] = &[
+        "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "wmv", "flv", "mpg",
+        "mpeg", "vob", "ogv", "3gp", "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus",
+        "wav", "wma", "ape", "aiff", "alac", "wv", "mka", "jpg", "jpeg", "png", "gif", "webp",
+        "bmp", "tif", "tiff", "avif", "heic", "txt", "nfo", "srt", "ass", "ssa", "sub", "vtt",
+        "pdf", "epub", "fb2", "mobi", "azw3", "djvu", "cbz", "cbr",
     ];
-    let Some(ext) = path.extension() else {
-        return true;
-    };
-    RISKY.contains(&ext.to_string_lossy().to_lowercase().as_str())
+    // Windows drops dots and spaces at the end: "a.exe. " is "a.exe" to it.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.trim_end_matches(['.', ' ']);
+    let kind = name.rsplit_once('.').map(|(_, k)| k.to_lowercase());
+    kind.is_some_and(|k| KINDS.contains(&k.as_str())) && !path.is_symlink()
+}
+
+/// A name with a line break in it must not add lines of its own to the playlist.
+fn playlist(path: &Path, url: &str) -> String {
+    let name = printable(&path.file_name().unwrap_or_default().to_string_lossy());
+    format!("#EXTM3U\n#EXTINF:-1,{name}\n{url}\n")
+}
+
+/// Readable by this user only: the address inside gives access to the file.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(path)?, text.as_bytes())
+}
+
+/// The window shows Roy's own pages and nothing else, whatever gets dropped or clicked.
+fn stay_home() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("stay-home")
+        .on_navigation(|_, url| is_home(url))
+        .build()
+}
+
+fn is_home(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "tauri" => host == "localhost",
+        "http" | "https" if host == "tauri.localhost" => true,
+        "http" => cfg!(debug_assertions) && host == "localhost" && url.port() == Some(5173),
+        _ => false,
+    }
 }
 
 fn show_window(handle: &AppHandle) {
@@ -318,14 +365,21 @@ fn open_sources(handle: &AppHandle, sources: impl IntoIterator<Item = String>) {
 }
 
 /// Picks magnet links and .torrent files out of command line arguments.
+///
+/// A web page can start Roy with a magnet link of its choosing. If a quote in it ever broke
+/// the command line apart, the rest must not turn into files to open, so a link comes alone.
 fn sources_from_args(args: &[String], cwd: &Path) -> Vec<String> {
+    let args = args.get(1..).unwrap_or_default();
+    if let Some(link) = args
+        .iter()
+        .find(|a| a.to_lowercase().starts_with("magnet:"))
+    {
+        return vec![link.clone()];
+    }
     args.iter()
-        .skip(1)
         .filter_map(|a| {
             let lower = a.to_lowercase();
-            if lower.starts_with("magnet:") {
-                Some(a.clone())
-            } else if lower.starts_with("file://") {
+            if lower.starts_with("file://") {
                 tauri::Url::parse(a).ok().and_then(|u| source_from_url(&u))
             } else if lower.ends_with(".torrent") {
                 // join() keeps absolute paths as they are.
@@ -451,6 +505,7 @@ pub fn run() {
             open_sources(handle, sources_from_args(&args, Path::new(&cwd)));
             show_window(handle);
         }))
+        .plugin(stay_home())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -478,6 +533,7 @@ pub fn run() {
             preview,
             cancel_preview,
             forget_preview,
+            conflicts,
             add,
             set_paused,
             set_all_paused,
@@ -565,33 +621,90 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn picks_sources_from_arguments() {
-        let args = [
-            "roy",
-            "--flag",
-            "MAGNET:?xt=1",
-            "My Film.TORRENT",
-            "notes.txt",
-        ]
-        .map(String::from);
         let cwd = std::env::temp_dir();
         assert_eq!(
-            sources_from_args(&args, &cwd),
-            [
-                "MAGNET:?xt=1".to_string(),
-                cwd.join("My Film.TORRENT").to_string_lossy().into()
-            ]
+            sources_from_args(
+                &args(&["roy", "--flag", "My Film.TORRENT", "notes.txt"]),
+                &cwd
+            ),
+            [cwd.join("My Film.TORRENT").to_string_lossy()]
+        );
+        assert_eq!(
+            sources_from_args(
+                &args(&["roy", "MAGNET:?xt=1", r"\\evil\share\a.torrent"]),
+                &cwd
+            ),
+            ["MAGNET:?xt=1"]
+        );
+        assert!(sources_from_args(&[], &cwd).is_empty());
+    }
+
+    #[test]
+    fn opens_only_what_cannot_run() {
+        for no in [
+            "setup.EXE",
+            "a.lnk",
+            "film.mkv.scr",
+            "README",
+            "a.exe.",
+            "a.exe ",
+            "a.exe. .",
+            "page.html",
+            "a.desktop",
+            "a.mkv.url",
+            "doc.docm",
+            "x.settingcontent-ms",
+            "mkv",
+        ] {
+            assert!(!safe_to_open(Path::new(no)), "{no}");
+        }
+        for yes in ["film.mkv", "Song.FLAC", "book.pdf", "art.jpg", "a.b.srt"] {
+            assert!(safe_to_open(Path::new(yes)), "{yes}");
+        }
+    }
+
+    #[test]
+    fn playlist_has_three_lines() {
+        let p = playlist(
+            Path::new("a\nfile:///etc/passwd\r\n.mkv"),
+            "http://127.0.0.1:1/t/0/0/a",
+        );
+        assert_eq!(p.lines().count(), 3, "{p}");
+        assert!(p.lines().nth(2).unwrap().starts_with("http://127.0.0.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playlist_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("play.m3u8");
+        std::fs::write(&p, "old and readable").unwrap();
+        write_private(&p, "x").unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 
     #[test]
-    fn never_launches_programs() {
-        for risky in ["setup.EXE", "a.lnk", "film.mkv.scr", "README"] {
-            assert!(runs_code(Path::new(risky)), "{risky}");
-        }
-        for fine in ["film.mkv", "song.flac", "book.pdf", "art.jpg"] {
-            assert!(!runs_code(Path::new(fine)), "{fine}");
+    fn stays_home() {
+        for (url, ok) in [
+            ("tauri://localhost/", true),
+            ("http://tauri.localhost/", true),
+            ("https://example.com/", false),
+            ("http://tauri.localhost.evil.com/", false),
+            ("file:///etc/passwd", false),
+            ("data:text/html,x", false),
+            ("tauri://evil/", false),
+        ] {
+            assert_eq!(is_home(&url.parse().unwrap()), ok, "{url}");
         }
     }
 }

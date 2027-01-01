@@ -93,7 +93,9 @@ class Store {
 
   explain(e: unknown): string {
     const s = String(e)
-    return this.t.errors[s] ?? s
+    // The engine adds context around its messages, so look for the known part.
+    const known = Object.keys(this.t.errors).find((k) => s.includes(k))
+    return known ? this.t.errors[known]! : s
   }
 
   /** Runs an action and tells the user when it fails. */

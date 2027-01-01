@@ -21,6 +21,13 @@
   let chosen = $state.raw<Set<number>>(new Set())
   let folder = $state(store.settings?.folder ?? '')
 
+  let existing = $state(0)
+  $effect(() => {
+    const [p, to] = [found, folder]
+    existing = 0
+    if (p) api.conflicts(p.hash, to).then((n) => p === found && to === folder && (existing = n), () => {})
+  })
+
   const isMagnet = $derived(!!source && !/\.torrent$/i.test(source) && !/^https?:/i.test(source))
   const title = $derived(found?.name ?? (source ? nameOf(source) : t.add))
   const picked = $derived(
@@ -136,6 +143,7 @@
       </div>
       <button class="btn" onclick={change}>{t.change}</button>
     </div>
+    {#if existing}<p class="warn" role="status">{t.conflict(existing)}</p>{/if}
     <div class="bar">
       <span>{t.files(found.files.length)}</span>
       {#if found.files.length > 1}
@@ -223,6 +231,10 @@
     padding: 12px 12px 12px 16px;
     border-radius: 8px;
     background: var(--hover);
+  }
+  .warn {
+    margin-top: 12px;
+    color: var(--danger);
   }
   .path {
     flex: 1;

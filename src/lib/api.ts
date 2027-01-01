@@ -13,6 +13,7 @@ const tauri = {
   preview: (source: string) => invoke<Preview>('preview', { source }),
   cancelPreview: (source: string) => invoke<void>('cancel_preview', { source }),
   forgetPreview: (hash: string) => invoke<void>('forget_preview', { hash }),
+  conflicts: (hash: string, folder: string) => invoke<number>('conflicts', { hash, folder }),
   add: (hash: string, folder: string, onlyFiles: number[] | null, paused: boolean) =>
     invoke<number>('add', { hash, folder, onlyFiles, paused }),
   setPaused: (id: number, paused: boolean) => invoke<void>('set_paused', { id, paused }),

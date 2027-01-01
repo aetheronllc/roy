@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+  # ringbuf: memory unsafety when dropping an element panics. Comes with librqbit-utp, which
+  # keeps plain bytes in it, and dropping a byte does nothing. Needs an update upstream.
+  "RUSTSEC-2026-0293",
+]

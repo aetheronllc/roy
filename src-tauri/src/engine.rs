@@ -21,6 +21,7 @@ use librqbit::{
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
+use tokio::io::AsyncReadExt;
 
 use crate::{
     pieces,
@@ -120,6 +121,7 @@ struct Pending {
     torrent: bytes_type::Bytes,
     peers: Vec<SocketAddr>,
     subfolder: PathBuf,
+    paths: Vec<PathBuf>,
 }
 
 /// `librqbit` hands out `bytes::Bytes`; name it once instead of adding a dependency.
@@ -264,13 +266,13 @@ impl Engine {
     /// takes; drop the future to give up.
     pub async fn preview(&self, source: &str) -> anyhow::Result<Preview> {
         let add = match classify(source)? {
-            Source::Url(u) => AddTorrent::from_url(u),
-            Source::File(p) => {
-                let bytes = tokio::fs::read(&p)
+            Source::Magnet(m) => AddTorrent::from_url(m),
+            Source::Web(u) => AddTorrent::from_bytes(download(&u).await?),
+            Source::File(p) => AddTorrent::from_bytes(
+                read_file(&p)
                     .await
-                    .with_context(|| format!("cannot read {}", p.display()))?;
-                AddTorrent::from_bytes(bytes)
-            }
+                    .with_context(|| format!("cannot read {}", p.display()))?,
+            ),
         };
         let opts = AddTorrentOptions {
             list_only: true,
@@ -301,8 +303,13 @@ impl Engine {
             .strip_prefix(&self.session_folder)
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let paths = list
+            .info
+            .iter_file_details()
+            .map(|f| f.filename.to_pathbuf())
+            .collect();
         let name = match list.info.name() {
-            Some(n) if !n.is_empty() => n.to_string(),
+            Some(n) if !n.is_empty() => printable(&n),
             _ => files
                 .first()
                 .map(|f| f.path.clone())
@@ -315,6 +322,7 @@ impl Engine {
                 torrent: list.torrent_bytes,
                 peers: list.seen_peers,
                 subfolder,
+                paths,
             },
         );
         Ok(Preview {
@@ -328,6 +336,18 @@ impl Engine {
 
     pub fn forget_preview(&self, hash: &str) {
         self.pending.lock().remove(hash);
+    }
+
+    /// How many of the torrent's files are already in `folder`. Adding the torrent keeps the
+    /// parts that match and overwrites the rest, so the user should know beforehand.
+    pub fn conflicts(&self, hash: &str, folder: &Path) -> usize {
+        let g = self.pending.lock();
+        let Some(p) = g.get(hash) else { return 0 };
+        let root = folder.join(&p.subfolder);
+        p.paths
+            .iter()
+            .filter(|f| root.join(f).symlink_metadata().is_ok())
+            .count()
     }
 
     /// Start a torrent that `preview` has read.
@@ -546,7 +566,7 @@ impl Engine {
         let live = s.live.as_ref();
         Torrent {
             id: h.id(),
-            name: h.name().unwrap_or_else(|| hash.clone()),
+            name: h.name().map_or_else(|| hash.clone(), |n| printable(&n)),
             hash,
             state,
             error: s.error.map(|e| first_line(&e)),
@@ -697,11 +717,57 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// A torrent file with a million pieces is 20 MB. Anything far beyond is not a torrent.
+const MAX_TORRENT_FILE: u64 = 64 * 1024 * 1024;
+
+async fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = tokio::fs::File::open(path).await?;
+    file.take(MAX_TORRENT_FILE + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MAX_TORRENT_FILE {
+        bail!("too big for a torrent file");
+    }
+    Ok(bytes)
+}
+
+/// Like `read_file`, for a web link: it may lead to something huge, or never end.
+async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("Roy/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build()?;
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(part) = resp.chunk().await? {
+        if (bytes.len() + part.len()) as u64 > MAX_TORRENT_FILE {
+            bail!("too big for a torrent file");
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Ok(bytes)
+}
+
 fn slashes(p: &Path) -> String {
     p.iter()
-        .map(|c| c.to_string_lossy())
+        .map(|c| printable(&c.to_string_lossy()))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Makes invisible characters visible. Some of them turn text around, so that
+/// "film\u{202e}vkm.exe" would be shown as "filmexe.mkv".
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{200e}' | '\u{200f}' | '\u{061c}' => '\u{fffd}',
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 /// The engine formats errors with a backtrace after the first line.
@@ -725,19 +791,23 @@ fn magnet(h: &ManagedTorrent) -> String {
 
 #[derive(Debug, PartialEq)]
 enum Source {
-    Url(String),
+    Magnet(String),
+    Web(String),
     File(PathBuf),
 }
 
 fn classify(raw: &str) -> anyhow::Result<Source> {
     let s = raw.trim();
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://")
-    {
-        return Ok(Source::Url(s.to_owned()));
+    if lower.starts_with("magnet:") {
+        // The engine expects the scheme in lower case.
+        return Ok(Source::Magnet(format!("magnet:{}", &s["magnet:".len()..])));
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(Source::Web(s.to_owned()));
     }
     if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(Source::Url(format!("magnet:?xt=urn:btih:{s}")));
+        return Ok(Source::Magnet(format!("magnet:?xt=urn:btih:{s}")));
     }
     let path = PathBuf::from(s);
     if path.is_absolute() {
@@ -755,20 +825,27 @@ mod tests {
         let hash = "a".repeat(40);
         assert_eq!(
             classify(&format!(" {hash}\n")).unwrap(),
-            Source::Url(format!("magnet:?xt=urn:btih:{hash}"))
+            Source::Magnet(format!("magnet:?xt=urn:btih:{hash}"))
+        );
+        assert_eq!(
+            classify("MAGNET:?xt=urn:btih:X").unwrap(),
+            Source::Magnet("magnet:?xt=urn:btih:X".into())
         );
         assert!(matches!(
-            classify("MAGNET:?xt=urn:btih:x").unwrap(),
-            Source::Url(_)
-        ));
-        assert!(matches!(
             classify("https://a.b/c.torrent").unwrap(),
-            Source::Url(_)
+            Source::Web(_)
         ));
         let abs = std::env::temp_dir().join("x.torrent");
         assert_eq!(classify(abs.to_str().unwrap()).unwrap(), Source::File(abs));
         assert!(classify("just text").is_err());
         assert!(classify("-").is_err());
         assert!(classify("").is_err());
+    }
+
+    #[test]
+    fn hidden_characters_show() {
+        assert_eq!(printable("film\u{202e}vkm.exe"), "film\u{fffd}vkm.exe");
+        assert_eq!(printable("a\nb"), "a\u{fffd}b");
+        assert_eq!(printable("Кино – 1 🎬.mkv"), "Кино – 1 🎬.mkv");
     }
 }

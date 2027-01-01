@@ -2607,8 +2607,6 @@ dependencies = [
 [[package]]
 name = "librqbit-core"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af3d5c9eec46a17b87123cee6280126056590143dd1bda7743681297e27737eb"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4108,11 +4106,13 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "futures-core",
  "getrandom 0.4.4",
  "librqbit",
  "mime_guess",
  "parking_lot 0.12.5",
  "percent-encoding",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
