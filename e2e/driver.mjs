@@ -15,9 +15,7 @@ async function call(method, path, body) {
 }
 
 export async function startDriver(env) {
-  // Windows: the driver has to match the installed WebView2, so CI says where it is.
-  const args = process.env.NATIVE_DRIVER ? ['--native-driver', process.env.NATIVE_DRIVER] : []
-  const p = spawn('tauri-driver', args, { env: { ...process.env, ...env }, stdio: 'ignore' })
+  const p = spawn('tauri-driver', [], { env: { ...process.env, ...env }, stdio: 'ignore' })
   for (let i = 0; i < 50; i++) {
     if (await fetch(`${BASE}/status`).then(() => true, () => false)) return p
     await sleep(100)
@@ -27,12 +25,8 @@ export async function startDriver(env) {
 
 export class Roy {
   static async launch(application, args = []) {
-    const options = { application, args }
-    // Where WebView2 keeps the app's data, and with it the port the driver connects to.
-    if (process.platform === 'win32')
-      options.webviewOptions = { userDataFolder: `${process.env.LOCALAPPDATA}\\uz.aetheron.roy\\EBWebView` }
     const s = await call('POST', '/session', {
-      capabilities: { alwaysMatch: { browserName: 'wry', 'tauri:options': options } },
+      capabilities: { alwaysMatch: { browserName: 'wry', 'tauri:options': { application, args } } },
     })
     const roy = new Roy()
     roy.path = `/session/${s.sessionId}`
