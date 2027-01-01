@@ -95,8 +95,8 @@ download folder, sizes are checked before memory is reserved, programs from a to
 started on a click, and the window cannot load or contact anything outside the app. The server
 that feeds your player listens on 127.0.0.1 only, behind a random address.
 
-Found a hole? Please report it privately through *Security, Report a vulnerability* in this
-repository.
+Found a hole? Open an issue that says so, without the details, and we will agree on a private way
+to pass them on.
 
 ## Thanks
 
