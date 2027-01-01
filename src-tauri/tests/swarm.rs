@@ -305,6 +305,60 @@ async fn magnet_with_chosen_files() {
     assert_eq!(read(s.downloads().join("Album/c.bin")), noise(MB, 5));
 }
 
+/// A single file goes straight into the download folder, which is the user's and has to stay,
+/// even when nothing else is in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_last_file_leaves_the_folder() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 21))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    assert!(s.downloads().join("a.bin").exists());
+    e.remove(id, true).await.unwrap();
+    assert!(!s.downloads().join("a.bin").exists());
+    assert!(s.downloads().exists(), "the download folder is gone");
+}
+
+/// Another program holds the file: say so instead of pretending it was deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn says_when_a_file_cannot_be_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let s = Swarm::new(&[("a.bin", noise(MB, 22)), ("dir/b.bin", noise(MB, 23))]).await;
+    let e = s.engine().await;
+    let open = |p: &Path| {
+        // Reading and writing by others is fine, deleting is not: what most players do.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(p)
+            .unwrap()
+    };
+    for stays in [true, false] {
+        let p = e.preview(s.file()).await.unwrap();
+        let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+        wait(&e, "finish", |t| t.state == State::Seeding).await;
+        let held = open(&s.downloads().join("Album/dir/b.bin"));
+        if stays {
+            let err = e.remove(id, true).await.unwrap_err().to_string();
+            assert!(err.contains("in use") && err.contains("b.bin"), "{err}");
+            assert!(
+                e.snapshot().torrents.is_empty() && !s.downloads().join("Album/a.bin").exists()
+            );
+            drop(held);
+        } else {
+            // Let go a moment later, like a player that is just closing.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(held);
+            });
+            e.remove(id, true).await.unwrap();
+            assert!(!s.downloads().join("Album").exists());
+        }
+    }
+}
+
 /// One Roy shares a folder, another gets it. The original is never touched.
 #[tokio::test(flavor = "multi_thread")]
 async fn shares_own_files() {

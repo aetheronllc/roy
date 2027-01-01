@@ -5,6 +5,7 @@ use std::{
     any::TypeId,
     collections::HashMap,
     fs::File,
+    io::IoSlice,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,9 +42,11 @@ impl StorageFactory for Factory {
                 files: Vec::new(),
             }));
         }
-        Ok(Box::new(
-            FilesystemStorageFactory::default().create(torrent, metadata)?,
-        ))
+        let files = FilesystemStorageFactory::default().create(torrent, metadata)?;
+        Ok(Box::new(Downloads {
+            files: Box::new(files),
+            own_folder: metadata.file_infos.len() > 1,
+        }))
     }
 
     /// The engine saves only torrents that live in ordinary files, which ours do.
@@ -53,6 +56,60 @@ impl StorageFactory for Factory {
 
     fn clone_box(&self) -> BoxStorageFactory {
         self.clone().boxed()
+    }
+}
+
+/// Ordinary files, except for one thing: the engine tidies up after a removed torrent by
+/// deleting its folder when it is empty, and for a single file that is the user's own
+/// download folder.
+struct Downloads {
+    files: Box<dyn TorrentStorage>,
+    /// The torrent has a folder to itself.
+    own_folder: bool,
+}
+
+impl TorrentStorage for Downloads {
+    fn remove_directory_if_empty(&self, path: &Path) -> anyhow::Result<()> {
+        if path.as_os_str().is_empty() && !self.own_folder {
+            return Ok(());
+        }
+        self.files.remove_directory_if_empty(path)
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(Self {
+            files: self.files.take()?,
+            own_folder: self.own_folder,
+        }))
+    }
+
+    fn init(&mut self, t: &ManagedTorrentShared, m: &TorrentMetadata) -> anyhow::Result<()> {
+        self.files.init(t, m)
+    }
+
+    fn pread_exact(&self, file: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        self.files.pread_exact(file, offset, buf)
+    }
+
+    fn pwrite_all(&self, file: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        self.files.pwrite_all(file, offset, buf)
+    }
+
+    fn pwrite_all_vectored(
+        &self,
+        file: usize,
+        offset: u64,
+        bufs: [IoSlice<'_>; 2],
+    ) -> anyhow::Result<usize> {
+        self.files.pwrite_all_vectored(file, offset, bufs)
+    }
+
+    fn remove_file(&self, file: usize, name: &Path) -> anyhow::Result<()> {
+        self.files.remove_file(file, name)
+    }
+
+    fn ensure_file_length(&self, file: usize, len: u64) -> anyhow::Result<()> {
+        self.files.ensure_file_length(file, len)
     }
 }
 

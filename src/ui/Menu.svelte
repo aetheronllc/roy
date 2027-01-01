@@ -38,9 +38,10 @@
     all[(i + step + all.length) % all.length]?.focus()
   }
 
+  // First the action, then the closing: once closed, the menu no longer knows its torrents.
   const act = (f: () => void) => () => {
-    onclose()
     f()
+    onclose()
   }
 </script>
 

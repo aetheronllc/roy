@@ -47,6 +47,14 @@ function torrent(name, files) {
   return Buffer.from(`d4:infod5:filesl${list}e4:name${s(name)}12:piece lengthi16384e6:pieces${s(pieces)}ee`)
 }
 
+/** Collects errors in the page, which otherwise pass without a trace. */
+const watchErrors = () =>
+  roy.js(() => {
+    window.broken = []
+    addEventListener('error', (e) => window.broken.push(e.message))
+    addEventListener('unhandledrejection', (e) => window.broken.push(String(e.reason)))
+  })
+
 async function addLink(link) {
   await roy.click('Add torrent')
   await roy.type('#src', link)
@@ -90,6 +98,7 @@ test('starts empty and explains what to do', async () => {
   setSettings({ downLimit: 20 * MB })
   roy = await Roy.launch(bin('roy'))
   await roy.sees('Drop a torrent here')
+  await watchErrors()
 })
 
 test('refuses nonsense with a clear message', async () => {
@@ -256,6 +265,30 @@ test('slow mode follows the clock', async () => {
   await roy.js(() => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('on a schedule')).querySelector('input').click())
   await roy.key(KEYS.esc)
   await roy.until('full speed', () => document.querySelector('.slow').getAttribute('aria-pressed') === 'false')
+})
+
+test('the right-click menu does what it says', async () => {
+  const menu = () => roy.rightClick('[data-id]')
+  const state = (s) => roy.until(s, (s) => document.querySelector('[data-id] .state').innerText === s, s)
+  await menu()
+  await roy.shot('menu')
+  await roy.click('Stop seeding')
+  await state('Done')
+  await menu()
+  await roy.click('Seed')
+  await state('Seeding')
+  await menu()
+  await roy.click('Copy magnet link')
+  await roy.sees('Magnet link copied')
+  await menu()
+  await roy.click('Open folder')
+  await roy.until('the menu to close', () => !document.querySelector('[role=menu]'))
+  await menu()
+  await roy.click('Remove')
+  await roy.sees('Remove “Demo”?')
+  await roy.key(KEYS.esc)
+  await roy.until('the sheet to close', () => !document.querySelector('dialog'))
+  assert.deepEqual(await roy.js(() => window.broken ?? []), [], 'no script errors')
 })
 
 test('filters, search and keyboard', async () => {

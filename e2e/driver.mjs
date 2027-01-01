@@ -62,7 +62,7 @@ export class Roy {
   async click(target) {
     const el = await this.until(`something to click: ${target}`, (t) => {
       const all = [...document.querySelectorAll('button, [role=option], [role=menuitem], input, select')]
-      const open = document.querySelector('dialog[open]')
+      const open = document.querySelector('dialog[open], [role=menu]')
       const pool = open ? all.filter((e) => open.contains(e)) : all
       const name = (e) => (e.ariaLabel || e.innerText || '').trim()
       return (
@@ -72,6 +72,18 @@ export class Roy {
       )
     }, target)
     await call('POST', `${this.path}/element/${el[ELEMENT]}/click`, {})
+  }
+
+  async rightClick(css) {
+    const el = await this.until(css, (c) => document.querySelector(c), css)
+    const origin = { [ELEMENT]: el[ELEMENT] }
+    const actions = [
+      { type: 'pointerMove', origin, x: 0, y: 0 },
+      { type: 'pointerDown', button: 2 },
+      { type: 'pointerUp', button: 2 },
+    ]
+    await call('POST', `${this.path}/actions`, { actions: [{ type: 'pointer', id: 'm', actions }] })
+    await this.until('the menu', () => document.querySelector('[role=menu]'))
   }
 
   async type(css, text) {

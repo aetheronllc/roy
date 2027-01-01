@@ -561,15 +561,25 @@ impl Engine {
     }
 
     pub async fn remove(&self, id: usize, delete_files: bool) -> anyhow::Result<()> {
-        let hash = self.handle(id)?.info_hash().as_string();
+        let h = self.handle(id)?;
+        let hash = h.info_hash().as_string();
         if delete_files && self.shared.read().contains_key(&hash) {
             bail!("these are your own files, Roy does not delete them");
         }
+        let root = h.output_folder().to_path_buf();
+        let files: Vec<PathBuf> = h.with_metadata(|m| {
+            let real = m.file_infos.iter().filter(|f| !f.attrs.padding);
+            real.map(|f| root.join(&f.relative_filename)).collect()
+        })?;
+        drop(h);
         self.session
             .delete(TorrentIdOrHash::Id(id), delete_files)
             .await?;
         self.in_progress.lock().remove(&id);
         self.forget_meta(&hash);
+        if delete_files {
+            finish_deleting(&root, files).await?;
+        }
         Ok(())
     }
 
@@ -883,6 +893,39 @@ async fn list_only(
 
 async fn read_torrent(session: &Arc<Session>, bytes: Vec<u8>) -> anyhow::Result<ListOnlyResponse> {
     list_only(session, AddTorrent::from_bytes(bytes)).await
+}
+
+/// The engine only logs the files it could not delete. On Windows that happens whenever
+/// another program has one open, so try for a while longer and then tell the user.
+async fn finish_deleting(root: &Path, mut files: Vec<PathBuf>) -> anyhow::Result<()> {
+    let own_folder = files.len() > 1;
+    let there = |f: &PathBuf| f.symlink_metadata().is_ok();
+    files.retain(there);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let folders: HashSet<PathBuf> = files
+        .iter()
+        .flat_map(|f| f.ancestors().skip(1).take_while(|d| *d != root))
+        .chain(own_folder.then_some(root))
+        .map(Path::to_path_buf)
+        .collect();
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        files.retain(|f| std::fs::remove_file(f).is_err() && there(f));
+        if files.is_empty() {
+            break;
+        }
+    }
+    let Some(first) = files.first() else {
+        let mut folders: Vec<_> = folders.into_iter().collect();
+        folders.sort_by_key(|d| std::cmp::Reverse(d.as_os_str().len()));
+        // Fails for a folder that holds something else, which is how it should be.
+        folders.iter().for_each(|d| drop(std::fs::remove_dir(d)));
+        return Ok(());
+    };
+    let name = first.strip_prefix(root).unwrap_or(first).display();
+    bail!("some files are in use by another program and were not deleted: {name}")
 }
 
 /// A torrent file with a million pieces is 20 MB. Anything far beyond is not a torrent.

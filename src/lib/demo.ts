@@ -120,7 +120,7 @@ let clock = 0
 let shared = 0
 
 export const demo: Api = {
-  boot: async () => ({ settings, version: '0.2.0', port: 51413, os: 'windows' }),
+  boot: async () => ({ settings, version: '0.2.1', port: 51413, os: 'windows' }),
   snapshot: async () => snap(),
   details: async (id): Promise<Details> => {
     const f = find(id)
