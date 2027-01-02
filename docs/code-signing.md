@@ -13,14 +13,9 @@ Releases of Roy are not signed yet. This is how they are made, and how they will
 
 # Privacy
 
-Roy has no accounts, no telemetry and no server of its own. It sends nothing to its authors.
+Roy has no accounts, no telemetry and no server of its own, and sends nothing to its authors. What
+it sends to others, and why: [privacy.md](privacy.md).
 
-What it does send, because that is how it works or because you asked for it:
-
-- **Peers, trackers and the DHT network** learn your IP address and which torrents you take part in.
-  That is how BitTorrent works. Settings, *Network*, can send all of it through a VPN or a proxy.
-- **GitHub** is asked twice a day whether there is a new version. Settings, *App*, turns it off.
-- **Feeds and web links** you add are fetched from the sites they are on.
-
-Everything Roy remembers stays in its data folder on your computer. Removing the program does not
-touch your downloads.
+This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it, except for the question to GitHub
+whether there is a new version, which Settings, *App*, turns off.

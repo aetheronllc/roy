@@ -145,7 +145,8 @@ to pass them on.
 
 ## Code signing and privacy
 
-Who builds and signs the releases, and what Roy sends where: [docs/code-signing.md](docs/code-signing.md).
+Who builds and signs the releases: [docs/code-signing.md](docs/code-signing.md). What Roy sends and
+where: [docs/privacy.md](docs/privacy.md).
 
 ## Thanks
 
