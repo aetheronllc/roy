@@ -4419,6 +4419,7 @@ dependencies = [
  "jiff 1.2.0",
  "keepawake",
  "librqbit",
+ "librqbit-dualstack-sockets",
  "librqbit-tracker-comms",
  "mime_guess",
  "network-interface",

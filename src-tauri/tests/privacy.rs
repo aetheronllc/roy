@@ -17,7 +17,7 @@ use axum::{Router, routing::get};
 use common::{MB, Swarm, noise, read, wait};
 use roy_lib::{
     engine::{Engine, State},
-    net::{Route, check_proxy, links},
+    net::check_proxy,
     settings::{RouteKind, Settings},
 };
 use tokio::{
@@ -151,9 +151,10 @@ async fn places(tracker_name: &str, seeder: Option<[u8; 4]>) -> Places {
 }
 
 impl Places {
+    #[cfg(not(windows))]
     /// Forgets what the UDP tracker was asked so far.
-    fn forget(&self) {
-        while self.udp.try_recv(&mut [0; 99]).is_ok() {}
+    async fn forget(&self) {
+        while self.udp_asked(Duration::from_millis(300)).await {}
     }
 
     async fn udp_asked(&self, within: Duration) -> bool {
@@ -270,6 +271,7 @@ async fn without_the_vpn_nothing_goes_out() {
 #[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread")]
 async fn sockets_stay_on_the_chosen_interface() {
+    use roy_lib::net::{Route, links};
     let _turn = TURN.lock().await;
     let Some(link) = links().into_iter().find(|l| l.v4.is_some()) else {
         return eprintln!("no network card here, nothing to check");
@@ -286,7 +288,7 @@ async fn sockets_stay_on_the_chosen_interface() {
     let e = again(&p.swarm, e, set).await;
     assert_eq!(e.route(), &Route::Vpn(link));
     assert!(e.listen_port().is_some());
-    p.forget();
+    p.forget().await;
     e.add(&found.hash, &p.swarm.downloads(), None, false)
         .await
         .unwrap();

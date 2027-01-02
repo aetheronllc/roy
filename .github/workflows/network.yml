@@ -32,6 +32,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      # A network that leads nowhere. Windows machines have one of their own.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo ip link add dead0 type dummy
+          sudo ip addr add 10.77.0.1/24 dev dead0
+          sudo ip link set dead0 up
+      - if: runner.os == 'macOS'
+        run: |
+          sudo ifconfig feth0 create
+          sudo ifconfig feth1 create
+          sudo ifconfig feth0 peer feth1
+          sudo ifconfig feth0 inet 10.77.0.1/24 up
+          sudo ifconfig feth1 up
       - run: mkdir -p dist && echo ok > dist/index.html
         shell: bash
       - run: cargo test --release --test network -- --ignored --nocapture --test-threads=1
