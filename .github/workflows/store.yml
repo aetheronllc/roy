@@ -1,0 +1,94 @@
+name: Microsoft Store
+
+# Builds the package for the Microsoft Store. Take store-upload from the run and give it to
+# Partner Center. How to: docs/store.md
+#
+# The identity is public and comes from repository variables (Settings, Secrets and variables,
+# Actions, Variables): STORE_NAME, STORE_PUBLISHER, STORE_PUBLISHER_DISPLAY, STORE_DISPLAY.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['store/**', 'scripts/store-*.ps1', 'e2e/store.mjs', 'src-tauri/src/packaged.rs', '.github/workflows/store.yml']
+
+permissions:
+  contents: read
+
+env:
+  STORE_NAME: ${{ vars.STORE_NAME }}
+  STORE_PUBLISHER: ${{ vars.STORE_PUBLISHER }}
+  STORE_PUBLISHER_DISPLAY: ${{ vars.STORE_PUBLISHER_DISPLAY }}
+  STORE_DISPLAY: ${{ vars.STORE_DISPLAY }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      # First a build with a debug port that no release has, to press its buttons.
+      - name: Try what is different in a package
+        shell: pwsh
+        run: |
+          npm install --no-save playwright-core@1.58
+          node e2e/windows.mjs config > port.json
+          npx tauri build --no-bundle --config port.json
+          scripts/store-package.ps1 -Exe src-tauri/target/release/roy.exe -Arch ${{ matrix.arch }} -Out try-out
+          scripts/store-try.ps1 (Get-Item try-out/*.msix).FullName
+          node e2e/store.mjs
+          if ($LASTEXITCODE) { exit 1 }
+          Get-Process roy | Stop-Process
+      - name: The real one
+        shell: pwsh
+        run: |
+          npx tauri build --no-bundle
+          if ($LASTEXITCODE) { exit 1 }
+          scripts/store-package.ps1 -Exe src-tauri/target/release/roy.exe -Arch ${{ matrix.arch }} -Out store-out
+          scripts/store-try.ps1 (Get-Item store-out/*.msix).FullName
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: store-${{ matrix.arch }}
+          path: store-out/*.msix
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: seen-${{ matrix.arch }}
+          path: smoke/*.png
+          if-no-files-found: ignore
+
+  bundle:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: store-*
+          merge-multiple: true
+          path: all
+      - shell: pwsh
+        run: scripts/store-bundle.ps1 -Dir all
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: store-upload
+          path: all/*.msixbundle
+          if-no-files-found: error

@@ -9,6 +9,7 @@ pub mod feeds;
 pub mod import;
 pub mod moving;
 pub mod net;
+pub mod packaged;
 pub mod pieces;
 pub mod remote;
 pub mod safety;

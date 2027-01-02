@@ -110,6 +110,8 @@ export interface Boot {
   settings: Settings
   defaults: Settings
   version: string
+  /** From the Microsoft Store, which updates it. */
+  store: boolean
   os: string
 }
 

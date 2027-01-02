@@ -143,7 +143,7 @@ const remote = () => ({ on: phone, links: phone ? ['http://192.168.1.20:51820/#k
 let shared = 0
 
 export const demo: Api = {
-  boot: async () => ({ settings, defaults: settings, version: '0.4.0', os: 'windows' }),
+  boot: async () => ({ settings, defaults: settings, version: '0.4.0', store: false, os: 'windows' }),
   snapshot: async () => snap(),
   details: async (id): Promise<Details> => {
     const f = find(id)

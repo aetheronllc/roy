@@ -71,5 +71,8 @@ codegen-units = 1
 opt-level = "s"
 strip = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["ApplicationModel", "ApplicationModel_Activation", "Data_Xml_Dom", "Storage", "Storage_Search", "UI_Notifications"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 xattr = "1"

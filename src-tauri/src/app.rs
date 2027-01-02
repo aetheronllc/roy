@@ -29,7 +29,7 @@ use crate::{
     engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, Unfinished, printable},
     feeds::{self, Feeds},
     import::Candidate,
-    net,
+    net, packaged,
     remote::{self, Remote, RemoteView},
     safety::{plain_folder, safe_to_open},
     settings::{Settings, write_private},
@@ -115,6 +115,8 @@ struct Boot {
     settings: Settings,
     defaults: Settings,
     version: &'static str,
+    /// From the Microsoft Store, which alone may update it.
+    store: bool,
     os: &'static str,
 }
 
@@ -125,6 +127,7 @@ async fn boot(app: State<'_, App>) -> Res<Boot> {
         settings: e.settings(),
         defaults: Settings::default(),
         version: env!("CARGO_PKG_VERSION"),
+        store: packaged::is_packaged(),
         os: std::env::consts::OS,
     })
 }
@@ -414,11 +417,17 @@ async fn check_proxy(settings: Settings) -> Res<()> {
 
 #[tauri::command]
 fn starts_at_login(handle: AppHandle) -> bool {
+    if packaged::is_packaged() {
+        return packaged::starts_at_login();
+    }
     handle.autolaunch().is_enabled().unwrap_or(false)
 }
 
 #[tauri::command]
 fn start_at_login(handle: AppHandle, on: bool) -> Res<()> {
+    if packaged::is_packaged() {
+        return packaged::start_at_login(on).map_err(text);
+    }
     let auto = handle.autolaunch();
     if on { auto.enable() } else { auto.disable() }.map_err(text)
 }
@@ -465,7 +474,10 @@ async fn open_file(handle: AppHandle, app: State<'_, App>, id: usize, file: usiz
     let url = e.stream_url(id, file).await.map_err(text)?;
     // A playlist opens in whatever player the system has for video, unlike a bare URL,
     // which would open in the browser.
-    let dir = handle.path().app_cache_dir().map_err(text)?;
+    let dir = match packaged::shared_cache() {
+        Some(d) if packaged::is_packaged() => d,
+        _ => handle.path().app_cache_dir().map_err(text)?,
+    };
     std::fs::create_dir_all(&dir).map_err(text)?;
     let list = dir.join("play.m3u8");
     // Private: the address inside gives access to the file.
@@ -494,7 +506,7 @@ fn set_labels(handle: AppHandle, app: State<'_, App>, labels: Labels) -> Res<()>
 /// Whether magnet links open in Roy. None where only the installer can decide (macOS).
 #[tauri::command]
 fn magnet_handler(handle: AppHandle) -> Option<bool> {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || packaged::is_packaged() {
         return None;
     }
     Some(handle.deep_link().is_registered("magnet").unwrap_or(false))
@@ -509,7 +521,8 @@ fn take_magnet_links(handle: AppHandle) -> Res<()> {
 fn ready(window: WebviewWindow, app: State<'_, App>) -> Res<()> {
     // Started together with the computer: wait in the tray. Without a tray there would be
     // no way to get to the window.
-    if std::env::args().any(|a| a == HIDDEN) && app.has_tray.load(Ordering::Relaxed) {
+    let hidden = std::env::args().any(|a| a == HIDDEN) || packaged::started_at_login();
+    if hidden && app.has_tray.load(Ordering::Relaxed) {
         tracing::info!("started in the tray");
         return Ok(());
     }
@@ -688,8 +701,7 @@ async fn ticker(handle: &AppHandle, engine: &Arc<Engine>) {
                     (name, error)
                 }
             };
-            let n = handle.notification().builder();
-            let _ = n.title(title).body(body).show();
+            notify(handle, &title, &body);
         }
         if visible {
             let _ = handle.emit("tick", &snap);
@@ -707,6 +719,19 @@ async fn ticker(handle: &AppHandle, engine: &Arc<Engine>) {
             engine.save_meta();
         }
         tokio::time::sleep(Duration::from_millis(if visible { 500 } else { 3000 })).await;
+    }
+}
+
+fn notify(handle: &AppHandle, title: &str, body: &str) {
+    let shown = match packaged::is_packaged() {
+        true => packaged::notify(title, body),
+        false => {
+            let n = handle.notification().builder();
+            n.title(title).body(body).show().map_err(Into::into)
+        }
+    };
+    if let Err(e) = shown {
+        tracing::info!("no notification: {e:#}");
     }
 }
 
@@ -754,6 +779,7 @@ async fn watch_updates(handle: AppHandle) {
         let engine = handle.state::<App>().engine().await;
         if let Ok(e) = engine
             && e.settings().check_updates
+            && !packaged::is_packaged()
             && let Ok(client) = e.route().client()
         {
             match update::check(&client).await {

@@ -462,6 +462,7 @@ const ru: Dict = {
   hour: (h, m) => (m ? `${h} ч ${m} мин` : `${h} ч`),
   day: (d) => ruN(d, 'день', 'дня', 'дней'),
   errors: {
+    'does not let Roy start at login': 'Windows запретила автозапуск. Разрешите его: Параметры, Приложения, Автозагрузка.',
     'does not move them': 'Это ваши файлы, Roy их не перемещает.',
     'is being moved already': 'Этот торрент уже перемещается.',
     'a file with this name already': 'В этой папке уже есть файлы с такими именами. Торрент остался на месте.',
@@ -734,6 +735,7 @@ const uz: Dict = {
   hour: (h, m) => (m ? `${h} soat ${m} daq` : `${h} soat`),
   day: (d) => `${d} kun`,
   errors: {
+    'does not let Roy start at login': 'Windows avtomatik ishga tushirishni taqiqlagan. Ruxsat bering: Sozlamalar, Ilovalar, Avtomatik yuklash.',
     'does not move them': 'Bu sizning fayllaringiz, Roy ularni koʻchirmaydi.',
     'is being moved already': 'Bu torrent koʻchirilmoqda.',
     'a file with this name already': 'Bu papkada shunday nomli fayllar bor. Torrent joyida qoldi.',

@@ -200,7 +200,7 @@
         <input type="checkbox" checked={login} onchange={(e) => startAtLogin(e.currentTarget.checked)} />
       </label>
       {@render check(t.setTray, 'keepInTray')}
-      {@render check(t.setUpdates, 'checkUpdates')}
+      {#if !store.boot?.store}{@render check(t.setUpdates, 'checkUpdates')}{/if}
       <div class="set">
         <span class="grow">
           <span>{t.reset}</span>
