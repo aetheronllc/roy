@@ -636,6 +636,35 @@ async fn moves_to_another_folder() {
     assert_eq!(t.folder, home);
 }
 
+/// The files are being checked again, or are just about to be. Moving waits for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_a_check() {
+    let s = Swarm::new(&[("a.bin", noise(150 * MB, 93)), ("b.bin", noise(MB, 94))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    for (i, pause) in [0, 2, 10, 40, 120].into_iter().enumerate() {
+        let checking = tokio::spawn({
+            let e = e.clone();
+            async move { e.recheck(id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let to = s.dir.path().join(format!("place {i}"));
+        // At that instant it may be out of the list, then the button is not there either.
+        while e.move_to(id, &to).is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let to = to.join("Album");
+        let (_, news) = wait(&e, "moved", |t| {
+            t.moving.is_none() && t.folder == to && t.state == State::Seeding
+        })
+        .await;
+        assert!(news.is_empty(), "after {pause} ms: {news:?}");
+        checking.await.unwrap().unwrap();
+    }
+}
+
 /// Killed between taking the torrent out and putting it back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_cut_short_is_finished_on_the_next_start() {

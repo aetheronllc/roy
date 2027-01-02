@@ -98,7 +98,7 @@ impl Engine {
         if clean.len() > 200 {
             bail!("too many trackers");
         }
-        self.reseat(id, async |seat| {
+        self.reseat(id, None, async |seat| {
             let old = BASE64_STANDARD.decode(&seat.torrent)?;
             seat.torrent = BASE64_STANDARD.encode(bencode::with_trackers(&old, &clean)?);
             Ok(())
@@ -108,7 +108,7 @@ impl Engine {
 
     /// Reads all the files again and downloads what is missing or damaged.
     pub async fn recheck(&self, id: usize) -> anyhow::Result<()> {
-        self.reseat(id, async |seat| {
+        self.reseat(id, None, async |seat| {
             seat.have = None;
             Ok(())
         })
@@ -116,16 +116,29 @@ impl Engine {
     }
 
     /// Takes the torrent out, lets `change` do its work, and puts it back, changed or not.
+    /// While its files are being checked that is an error, unless there is somebody who can wait
+    /// and be stopped.
     async fn reseat(
         &self,
         id: usize,
+        patient: Option<&Progress>,
         change: impl AsyncFnOnce(&mut Seat) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let _one_at_a_time = self.seat_lock.lock().await;
-        let h = self.handle(id)?;
-        if matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
-            bail!("wait until the files are checked");
-        }
+        let (_one_at_a_time, h) = loop {
+            let lock = self.seat_lock.lock().await;
+            let h = self.handle(id)?;
+            if !matches!(h.stats().state, TorrentStatsState::Initializing { .. }) {
+                break (lock, h);
+            }
+            let Some(p) = patient else {
+                bail!("wait until the files are checked");
+            };
+            if p.stop.load(Relaxed) {
+                bail!("cancelled");
+            }
+            drop((lock, h));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
         let as_it_was = self.describe(&h);
         let paused = h.is_paused();
         if !matches!(
@@ -343,6 +356,8 @@ impl Engine {
     async fn carry(&self, id: usize, hash: &str, progress: &Arc<Progress>) -> anyhow::Result<()> {
         let moving = self.meta.lock().get(hash).and_then(|m| m.moving.clone());
         let to = moving.context("nowhere to move")?.to;
+        // It may be out at this moment, for a new check of its files.
+        drop(self.seat_lock.lock().await);
         let files = self.files_of(id).await?;
         let target = match &files.subfolder {
             Some(s) => to.join(s),
@@ -389,7 +404,7 @@ impl Engine {
 
         let root = files.root.clone();
         let switched = self
-            .reseat(id, async |seat| {
+            .reseat(id, Some(progress), async |seat| {
                 seat.folder = target.clone();
                 if !same_disk {
                     for f in &names {
