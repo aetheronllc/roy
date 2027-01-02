@@ -47,6 +47,7 @@ const tauri = {
   checkProxy: (settings: Settings) => invoke<void>('check_proxy', { settings }),
   startsAtLogin: () => invoke<boolean>('starts_at_login'),
   startAtLogin: (on: boolean) => invoke<void>('start_at_login', { on }),
+  setSlow: (on: boolean) => invoke<void>('set_slow', { on }),
   reveal: (id: number) => invoke<void>('reveal', { id }),
   copyText: (text: string) => invoke<void>('copy_text', { text }),
   openFile: (id: number, file: number) => invoke<void>('open_file', { id, file }),

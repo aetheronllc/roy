@@ -22,7 +22,9 @@
   let dragged = $state.raw<string[] | null>(null)
   const dragging = $derived(!!dragged)
   const dropText = $derived(dragged?.length && !dragged.some(isTorrent) ? t.dropShare : t.dropTitle)
-  let menu = $state.raw<{ x: number; y: number; items: Torrent[] } | null>(null)
+  let menu = $state.raw<{ x: number; y: number; ids: Set<number> } | null>(null)
+  // As they are now, not as they were when the menu opened.
+  const menuItems = $derived(store.torrents.filter((x) => menu?.ids.has(x.id)))
   let searchBox = $state<HTMLInputElement>()
   let list = $state<HTMLElement>()
   let anchor: number | null = null
@@ -96,7 +98,7 @@
   function context(e: MouseEvent, item: Torrent) {
     e.preventDefault()
     if (!store.selected.has(item.id)) store.selected = new Set([item.id])
-    menu = { x: e.clientX, y: e.clientY, items: store.torrents.filter((x) => store.selected.has(x.id)) }
+    menu = { x: e.clientX, y: e.clientY, ids: store.selected }
   }
 
   function step(by: number) {
@@ -296,7 +298,7 @@
   {#if store.sharing !== null}<ShareSheet />{/if}
   {#if store.importing}<ImportSheet />{/if}
   {#if store.feedsOpen}<FeedsSheet />{/if}
-  {#if menu}<Menu {...menu} onclose={() => (menu = null)} />{/if}
+  {#if menu && menuItems.length}<Menu x={menu.x} y={menu.y} items={menuItems} onclose={() => (menu = null)} />{/if}
 {/if}
 
 {#if store.toast}

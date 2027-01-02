@@ -146,7 +146,8 @@ struct Pending {
     torrent: bytes_type::Bytes,
     peers: Vec<SocketAddr>,
     subfolder: PathBuf,
-    paths: Vec<PathBuf>,
+    /// Names on the disk, with sizes.
+    files: Vec<(PathBuf, u64)>,
 }
 
 /// `librqbit` hands out `bytes::Bytes`; name it once instead of adding a dependency.
@@ -175,13 +176,15 @@ pub struct Engine {
     /// The session's own default folder; only used to work out subfolder names.
     session_folder: PathBuf,
     settings: RwLock<Settings>,
+    saving: Mutex<()>,
     pub(crate) meta: Mutex<MetaMap>,
     /// Torrents the user is looking at in the "add" sheet, by info hash.
     pending: Mutex<HashMap<String, Pending>>,
     pub(crate) shared: Shared,
     /// What the clock said last time; None while the schedule is off.
     scheduled: Mutex<Option<bool>>,
-    /// Seen downloading in this run, so finishing them is news.
+    /// Not finished when last seen, so finishing them is news. Small ones may be done before
+    /// anyone sees them downloading, which is why they are put here beforehand.
     in_progress: Mutex<HashSet<usize>>,
     /// When each running download last got anything. The stuck ones do not hold up the queue.
     moved: Mutex<HashMap<usize, Instant>>,
@@ -392,6 +395,7 @@ impl Engine {
             data_dir,
             session_folder,
             settings: RwLock::new(settings),
+            saving: Default::default(),
             pending: Default::default(),
             shared,
             scheduled: Default::default(),
@@ -409,6 +413,9 @@ impl Engine {
         });
         for t in engine.snapshot().torrents {
             engine.apply_limits(t.id);
+            if t.finished_at.is_none() && !t.shared {
+                engine.in_progress.lock().insert(t.id);
+            }
         }
         engine.finish_interrupted().await;
         Ok(engine)
@@ -441,7 +448,7 @@ impl Engine {
     pub fn take_over(&self, u: Unfinished) {
         *self.pending.lock() = u.pending;
         *self.scheduled.lock() = u.scheduled;
-        *self.in_progress.lock() = u.in_progress;
+        self.in_progress.lock().extend(u.in_progress);
     }
 
     pub fn listen_port(&self) -> Option<u16> {
@@ -455,6 +462,15 @@ impl Engine {
     }
 
     pub fn set_settings(&self, new: Settings) -> anyhow::Result<()> {
+        self.change_settings(|s| *s = new)
+    }
+
+    /// Reading, changing and saving in one go. The window, the clock and a phone may all want
+    /// to change something at the same moment, and none must undo what another has just done.
+    pub fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        let _one_at_a_time = self.saving.lock();
+        let mut new = self.settings();
+        change(&mut new);
         if !new.folder.is_absolute() {
             bail!("the download folder must be a full path");
         }
@@ -470,6 +486,10 @@ impl Engine {
             self.recount.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    pub fn set_slow(&self, on: bool) -> anyhow::Result<()> {
+        self.change_settings(|s| s.slow = on)
     }
 
     // ---- adding ----
@@ -508,10 +528,10 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         let subfolder = self.own_folder(&list);
-        let paths = list
+        let on_disk = list
             .info
             .iter_file_details()
-            .map(|f| safety::stored_name(f.filename.to_pathbuf()))
+            .map(|f| (safety::stored_name(f.filename.to_pathbuf()), f.len))
             .collect();
         let name = match list.info.name() {
             Some(n) if !n.is_empty() => printable(&n),
@@ -527,7 +547,7 @@ impl Engine {
                 torrent: list.torrent_bytes,
                 peers: list.seen_peers,
                 subfolder,
-                paths,
+                files: on_disk,
             },
         );
         Ok(Preview {
@@ -595,6 +615,9 @@ impl Engine {
                     let m = g.entry(hash).or_default();
                     m.queued = queued;
                     meta(m);
+                    if m.finished_at.is_none() {
+                        self.in_progress.lock().insert(id);
+                    }
                 }
                 self.save_meta();
                 Ok(id)
@@ -649,9 +672,9 @@ impl Engine {
         let g = self.pending.lock();
         let Some(p) = g.get(hash) else { return 0 };
         let root = folder.join(&p.subfolder);
-        p.paths
+        p.files
             .iter()
-            .filter(|f| root.join(f).symlink_metadata().is_ok())
+            .filter(|(f, _)| root.join(f).symlink_metadata().is_ok())
             .count()
     }
 
@@ -669,14 +692,25 @@ impl Engine {
         if only_files.as_ref().is_some_and(Vec::is_empty) {
             bail!("no files selected");
         }
-        let (torrent, peers, subfolder) = {
+        let (torrent, peers, subfolder, files) = {
             let g = self.pending.lock();
             let p = g
                 .get(hash)
                 .context("this torrent is no longer open, add it again")?;
-            (p.torrent.clone(), p.peers.clone(), p.subfolder.clone())
+            (
+                p.torrent.clone(),
+                p.peers.clone(),
+                p.subfolder.clone(),
+                p.files.clone(),
+            )
         };
         let target = folder.join(subfolder);
+        let wanted = |i: &usize| only_files.as_ref().is_none_or(|o| o.contains(i));
+        let there = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| wanted(i))
+            .all(|(_, (f, size))| target.join(f).metadata().is_ok_and(|m| m.len() == *size));
         let queued = !paused && !self.has_room();
         let opts = AddTorrentOptions {
             paused: paused || queued,
@@ -704,6 +738,9 @@ impl Engine {
                     let m = g.entry(hash.to_owned()).or_default();
                     m.added_at = now();
                     m.queued = queued;
+                }
+                if !there {
+                    self.in_progress.lock().insert(id);
                 }
                 self.save_meta();
                 Ok(id)
@@ -969,9 +1006,16 @@ impl Engine {
         if files.is_empty() {
             bail!("no files selected");
         }
+        let missing = files
+            .iter()
+            .any(|f| self.file(id, *f).is_ok_and(|(_, whole)| !whole));
         self.session
             .update_only_files(&self.handle(id)?, &files)
-            .await
+            .await?;
+        if missing {
+            self.in_progress.lock().insert(id);
+        }
+        Ok(())
     }
 
     // ---- files on disk ----
@@ -1019,9 +1063,7 @@ impl Engine {
             && !only.contains(&file)
         {
             only.push(file);
-            self.session
-                .update_only_files(&h, &only.into_iter().collect())
-                .await?;
+            self.select_files(id, only.into_iter().collect()).await?;
         }
         self.start_now(id).await?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -1031,13 +1073,16 @@ impl Engine {
     // ---- looking ----
 
     pub fn snapshot(&self) -> Snapshot {
+        // Before the handles: a torrent being put back is then in one of the two for sure.
+        let out = self.out.lock().clone();
         let handles: Vec<_> = self
             .session
             .with_torrents(|it| it.map(|(_, h)| h.clone()).collect());
         let mut torrents: Vec<_> = handles.iter().map(|h| self.describe(h)).collect();
-        for (id, t) in self.out.lock().iter() {
-            torrents.retain(|t| t.id != *id);
-            torrents.push(t.clone());
+        for (id, t) in out {
+            if !torrents.iter().any(|t| t.id == id) {
+                torrents.push(t);
+            }
         }
         torrents.sort_by_key(|t| std::cmp::Reverse((t.added_at, t.id)));
         Snapshot {
@@ -1210,7 +1255,7 @@ impl Engine {
     /// Follows the slow mode schedule, `minute` being minutes since midnight. It acts only when
     /// a period starts or ends, so the user can still switch by hand in between.
     pub fn follow_clock(&self, minute: u16) {
-        let mut s = self.settings();
+        let s = self.settings();
         let mut last = self.scheduled.lock();
         let now = s.slow_auto.then(|| s.slow_at(minute));
         if *last == now {
@@ -1223,11 +1268,10 @@ impl Engine {
             (None, _) => s.slow,
         };
         *last = now;
-        if s.slow != slow {
-            s.slow = slow;
-            if let Err(e) = self.set_settings(s) {
-                tracing::warn!("cannot switch slow mode: {e:#}");
-            }
+        if s.slow != slow
+            && let Err(e) = self.set_slow(slow)
+        {
+            tracing::warn!("cannot switch slow mode: {e:#}");
         }
     }
 

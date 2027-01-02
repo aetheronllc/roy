@@ -318,7 +318,17 @@ async fn cancel_move(app: State<'_, App>, id: usize) -> Res<()> {
 
 #[tauri::command]
 async fn set_settings(app: State<'_, App>, settings: Settings) -> Res<()> {
-    app.engine().await?.set_settings(settings).map_err(text)
+    let change = |s: &mut Settings| {
+        // The clock may have switched it while this was on its way.
+        let slow = s.slow;
+        *s = Settings { slow, ..settings };
+    };
+    app.engine().await?.change_settings(change).map_err(text)
+}
+
+#[tauri::command]
+async fn set_slow(app: State<'_, App>, on: bool) -> Res<()> {
+    app.engine().await?.set_slow(on).map_err(text)
 }
 
 #[tauri::command]
@@ -866,6 +876,7 @@ pub fn run() {
             move_to,
             cancel_move,
             set_settings,
+            set_slow,
             look_for_others,
             import,
             feeds,

@@ -978,3 +978,55 @@ async fn a_subscription_downloads_what_is_new() {
     assert_eq!((v.feed.title.as_str(), v.items.len()), ("Shows", 4));
     assert!(v.items[2].seen && v.items[2].fits && !v.items[1].fits);
 }
+
+/// Small torrents may be done before anyone has looked even once.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_is_noticed_however_quick() {
+    let s = Swarm::new(&[("a.bin", noise(999, 121)), ("b.bin", noise(99, 122))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let a = p.files.iter().find(|f| f.path == "a.bin").unwrap().id;
+    let id = e
+        .add(&p.hash, &s.downloads(), Some(vec![a]), false)
+        .await
+        .unwrap();
+    let news = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await; // without looking
+        let snap = e.snapshot();
+        assert_eq!(snap.torrents[0].state, State::Seeding);
+        e.tick(&snap).await.len()
+    };
+    assert_eq!(news().await, 1);
+    assert_eq!(news().await, 0, "only once");
+    e.select_files(id, HashSet::from([0, 1])).await.unwrap();
+    assert!(news().await <= 1);
+    assert_eq!(news().await, 0);
+
+    // The files are there already, so adding the torrent again is no news.
+    e.remove(id, false).await.unwrap();
+    let p = e.preview(s.file()).await.unwrap();
+    e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    assert_eq!(news().await, 0);
+}
+
+/// The clock and the window change different settings at the same moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_change_of_settings_undoes_another() {
+    let s = Swarm::new(&[("a.bin", noise(9, 131))]).await;
+    let e = s.engine().await;
+    let (a, b) = (e.clone(), e.clone());
+    let clock = tokio::task::spawn_blocking(move || {
+        for i in 1..=200 {
+            a.change_settings(|s| s.slow_up = i).unwrap();
+        }
+    });
+    let window = tokio::task::spawn_blocking(move || {
+        for i in 1..=200 {
+            b.change_settings(|s| s.slow_down = i).unwrap();
+            assert_eq!(b.settings().slow_down, i);
+        }
+    });
+    clock.await.unwrap();
+    window.await.unwrap();
+    assert_eq!((e.settings().slow_up, e.settings().slow_down), (200, 200));
+}

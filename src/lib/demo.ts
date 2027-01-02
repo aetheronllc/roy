@@ -235,6 +235,7 @@ export const demo: Api = {
   remove: async (id) => void fakes.splice(fakes.findIndex((f) => f.t.id === id), 1),
   selectFiles: async (id, files) => find(id).files.forEach((f) => (f.included = files.includes(f.id))),
   setSettings: async (s) => void (settings = s),
+  setSlow: async (on) => void (settings = { ...settings, slow: on }),
   reveal: async () => {},
   copyText: async (text) => navigator.clipboard.writeText(text),
   openFile: async () => {},

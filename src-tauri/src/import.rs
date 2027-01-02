@@ -396,7 +396,8 @@ impl Engine {
                     .with_context(|| format!("cannot rename {}", from.display()))?;
             }
         }
-        if r.complete && at.whole && r.skipped.is_empty() {
+        let done = r.complete && at.whole;
+        if done && r.skipped.is_empty() {
             // Saves reading terabytes again. The engine tries some pieces before it believes this.
             let mut bits = vec![0xff; pieces.div_ceil(8)];
             if let Some(last) = bits.last_mut() {
@@ -415,6 +416,7 @@ impl Engine {
         self.add_known(torrent, &at.folder, only, r.paused, |m| {
             m.added_at = r.added_at;
             m.uploaded_before = r.uploaded;
+            m.finished_at = done.then_some(r.added_at);
         })
         .await
     }

@@ -407,11 +407,7 @@ async fn obey(ctx: &Arc<Ctx>, session: &str, order: Order) -> anyhow::Result<Val
         }
         Order::Pause { id } => engine.pause(id).await?,
         Order::Resume { id } => engine.resume(id).await?,
-        Order::Slow { on } => {
-            let mut s = engine.settings();
-            s.slow = on;
-            engine.set_settings(s)?;
-        }
+        Order::Slow { on } => engine.set_slow(on)?,
         Order::Add { link } => {
             let link = link.trim().to_owned();
             let lower = link.to_lowercase();

@@ -138,7 +138,8 @@ class Store {
     this.saving++
     return (this.lastSave = this.lastSave.then(async () => {
       try {
-        await api.setSettings(next)
+        if (Object.keys(patch).some((k) => k !== 'slow')) await api.setSettings(next)
+        if (patch.slow !== undefined) await api.setSlow(patch.slow)
         this.accepted = next
         return true
       } catch (e) {
