@@ -490,10 +490,12 @@ test('moving to another folder and back', async () => {
 
 test('a phone with the code can look and give orders', async (ctx) => {
   const on = await (async () => {
-    let r = await invoke('remote', {})
+    // It refuses where there is no home network.
+    const ask = () => invoke('remote', {}).catch((e) => ({ error: e.message }))
+    let r = await ask()
     await openSettings('Network')
     await tick('Control from a phone')
-    for (let i = 0; i < 50 && !r.on; i++, await sleep(100)) r = await invoke('remote', {})
+    for (let i = 0; i < 50 && !r.on && !r.error; i++, await sleep(100)) r = await ask()
     return r
   })()
   await closeSheet()
