@@ -1,10 +1,10 @@
-**Share your own files.** Drop a file or a folder on the window and get a link to send. Roy only reads your files: it never changes or deletes them.
+**Only through a VPN or a proxy.** Choose it in Settings, *Network*. Every connection is tied to the VPN, and when it drops, downloads stop and go on once it is back. The proxy is SOCKS5; whatever it cannot carry is switched off.
 
-**Slow mode on a schedule**, for example in working hours.
+**Warnings about programs.** A program that pretends to be a film, like `film.mkv.exe`, is pointed out and not selected. Everything downloaded is marked as coming from the internet, so Windows and macOS check it before it first runs.
 
-**Free space** is shown before a download starts, with a warning when it will not fit.
+**Downloads take turns**: choose how many run at the same time.
 
-**New versions** are announced in the window. Roy asks GitHub twice a day; you can turn this off.
+**Settings are in four tabs**, with new ones: start at login, keep the computer awake while downloading, back to the defaults. A new port works at once, without a restart.
 
 ### Which file
 

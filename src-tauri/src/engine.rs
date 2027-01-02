@@ -3,11 +3,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, bail};
@@ -18,14 +21,17 @@ use librqbit::{
     Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
     dht::DhtPersistenceConfig, limits::LimitsConfig, storage::StorageFactoryExt,
 };
+use librqbit_tracker_comms::{TrackerPolicy, set_tracker_policy};
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use tokio::{io::AsyncReadExt, task::JoinSet};
 
 use crate::{
+    net::{Route, proxy_url},
     pieces,
-    settings::{self, MetaMap, Settings},
+    safety::{self, Risk, risk},
+    settings::{self, MetaMap, RouteKind, Settings},
     share::{self, Progress},
     storage::{Factory, Shared},
     stream::StreamServer,
@@ -41,6 +47,8 @@ pub enum State {
     /// Verifying what is already on disk.
     Checking,
     Downloading,
+    /// Waits until one of the running downloads is done.
+    Queued,
     Seeding,
     /// Paused before the download finished.
     Paused,
@@ -80,6 +88,10 @@ pub struct Snapshot {
     pub up: u64,
     /// Slow mode, which the clock may have switched.
     pub slow: bool,
+    /// The port peers connect to. None while nobody can.
+    pub port: Option<u16>,
+    /// The chosen VPN or proxy is missing, so nothing goes out.
+    pub blocked: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -90,6 +102,7 @@ pub struct FileRow {
     pub size: u64,
     pub have: u64,
     pub included: bool,
+    pub risk: Option<Risk>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -156,8 +169,63 @@ pub struct Engine {
     scheduled: Mutex<Option<bool>>,
     /// Seen downloading in this run, so finishing them is news.
     in_progress: Mutex<HashSet<usize>>,
+    /// When each running download last got anything. The stuck ones do not hold up the queue.
+    moved: Mutex<HashMap<usize, Instant>>,
+    /// The download limit was lowered, and some of the running ones have to wait again.
+    recount: AtomicBool,
+    network: Network,
+    /// Keeps the port that stands in for a proxy while the network is blocked.
+    _dead_end: Option<DeadEnd>,
 }
 
+#[derive(Default)]
+pub struct Unfinished {
+    pending: HashMap<String, Pending>,
+    scheduled: Option<bool>,
+    in_progress: HashSet<usize>,
+}
+
+/// What the running engine was started with. To change any of it, the engine starts anew.
+#[derive(Clone, Debug, PartialEq)]
+struct Network {
+    route: Route,
+    port: u16,
+    upnp: bool,
+}
+
+impl Network {
+    fn now(s: &Settings) -> Self {
+        Self {
+            route: Route::now(s),
+            port: s.port,
+            upnp: s.upnp,
+        }
+    }
+}
+
+/// A proxy that hangs up on everyone. An engine pointed at it can look after files but reaches
+/// nobody.
+struct DeadEnd {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DeadEnd {
+    async fn open() -> std::io::Result<Self> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let url = format!("socks5h://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        Ok(Self { url, task })
+    }
+}
+
+impl Drop for DeadEnd {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Clone)]
 pub struct EngineOptions {
     pub data_dir: PathBuf,
     pub default_folder: PathBuf,
@@ -183,67 +251,112 @@ impl Engine {
             .collect();
 
         let public = opts.public_network;
-        let ipv4_only = !has_ipv6();
-        let session_opts = |port: u16, upnp: bool| SessionOptions {
-            dht: public.then(|| DhtSessionConfig {
-                persistence: Some(DhtPersistenceConfig {
-                    config_filename: Some(data_dir.join("dht.json")),
+        let mut network = Network::now(&settings);
+        let mut dead_end = None;
+        let session_folder = data_dir.join("unsorted");
+
+        let open = async |network: &Network, dead_end: &Option<DeadEnd>, port: u16| {
+            let direct = network.route == Route::Direct;
+            let vpn = match &network.route {
+                Route::Vpn(link) => Some(link),
+                _ => None,
+            };
+            let proxy_url = match &network.route {
+                Route::Proxy(url) => Some(url.clone()),
+                Route::Blocked => dead_end.as_ref().map(|d| d.url.clone()),
+                _ => None,
+            };
+            let ipv4_only = !has_ipv6() || (cfg!(windows) && vpn.is_some());
+            // A proxy carries outgoing TCP and nothing else. DHT, UDP trackers, uTP and incoming
+            // connections would all go around it, so they are off.
+            let sockets = direct || vpn.is_some();
+            let listen_ip: IpAddr = match vpn.and_then(|l| l.v4) {
+                // Windows ties only what is sent to an interface, not what is received.
+                Some(ip) if cfg!(windows) => ip.into(),
+                _ => Ipv6Addr::UNSPECIFIED.into(),
+            };
+            set_tracker_policy(TrackerPolicy {
+                udp: sockets,
+                http: network.route.client().ok(),
+            });
+            let options = SessionOptions {
+                dht: (public && sockets).then(|| DhtSessionConfig {
+                    persistence: Some(DhtPersistenceConfig {
+                        config_filename: Some(data_dir.join("dht.json")),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
-                ..Default::default()
-            }),
-            disable_local_service_discovery: !public,
-            fastresume: true,
-            persistence: Some(SessionPersistenceConfig::Json {
-                folder: Some(data_dir.join("session")),
-            }),
-            listen: Some(ListenerOptions {
-                mode: ListenerMode::TcpAndUtp,
-                listen_addr: (Ipv6Addr::UNSPECIFIED, port).into(),
+                // These two talk to the local network, which is not where the VPN is.
+                disable_local_service_discovery: !(public && direct),
+                disable_trackers: network.route == Route::Blocked,
+                fastresume: true,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(data_dir.join("session")),
+                }),
+                bind_device_name: vpn.map(|l| l.name.clone()),
+                listen: sockets.then(|| ListenerOptions {
+                    mode: ListenerMode::TcpAndUtp,
+                    listen_addr: (listen_ip, port).into(),
+                    ipv4_only,
+                    enable_upnp_port_forwarding: public && direct && network.upnp,
+                    ..Default::default()
+                }),
+                connect: Some(ConnectionOptions {
+                    enable_tcp: true,
+                    proxy_url,
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: Some(Duration::from_secs(5)),
+                        ..Default::default()
+                    }),
+                }),
+                default_storage_factory: Some(
+                    Factory {
+                        shared: shared.clone(),
+                    }
+                    .boxed(),
+                ),
+                ratelimits: limits(&settings),
                 ipv4_only,
-                enable_upnp_port_forwarding: public && upnp,
+                concurrent_init_limit: Some(2),
+                client_name_and_version: Some(concat!("Roy ", env!("CARGO_PKG_VERSION")).into()),
                 ..Default::default()
-            }),
-            connect: Some(ConnectionOptions {
-                enable_tcp: true,
-                peer_opts: Some(PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(5)),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            default_storage_factory: Some(
-                Factory {
-                    shared: shared.clone(),
-                }
-                .boxed(),
-            ),
-            ratelimits: limits(&settings),
-            ipv4_only,
-            concurrent_init_limit: Some(2),
-            client_name_and_version: Some(concat!("Roy ", env!("CARGO_PKG_VERSION")).into()),
-            ..Default::default()
+            };
+            Session::new_with_opts(session_folder.clone(), options).await
         };
 
-        let session_folder = data_dir.join("unsorted");
-        let first = Session::new_with_opts(
-            session_folder.clone(),
-            session_opts(settings.port, settings.upnp),
-        )
-        .await;
-        let session = match first {
-            Ok(s) => s,
-            // The chosen port may be taken. Working on another one beats not starting.
-            Err(e) if settings.port != 0 => {
-                tracing::warn!(
-                    "port {} did not work, using a free one: {e:#}",
-                    settings.port
-                );
-                Session::new_with_opts(session_folder.clone(), session_opts(0, settings.upnp))
-                    .await?
+        if network.route == Route::Blocked {
+            dead_end = Some(DeadEnd::open().await?);
+        }
+        let mut started = open(&network, &dead_end, network.port).await;
+        // The chosen port may be taken, if only by the engine that ran a moment ago.
+        for _ in 0..3 {
+            if started.is_ok() || network.port == 0 {
+                break;
             }
-            Err(e) => return Err(e),
-        };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            started = open(&network, &dead_end, network.port).await;
+        }
+        if let Err(e) = &started
+            && network.port != 0
+        {
+            // Working on another one beats not starting.
+            tracing::warn!(
+                "port {} did not work, using a free one: {e:#}",
+                network.port
+            );
+            started = open(&network, &dead_end, 0).await;
+        }
+        if let Err(e) = &started
+            && network.route != Route::Direct
+        {
+            // The VPN went away this very moment, or the system does not let us tie to it.
+            tracing::warn!("no way out through the VPN or proxy: {e:#}");
+            network.route = Route::Blocked;
+            dead_end = Some(DeadEnd::open().await?);
+            started = open(&network, &dead_end, 0).await;
+        }
+        let session = started?;
 
         let streams = StreamServer::start(session.clone()).await?;
         Ok(Arc::new(Self {
@@ -258,7 +371,41 @@ impl Engine {
             shared,
             scheduled: Default::default(),
             in_progress: Default::default(),
+            moved: Default::default(),
+            recount: AtomicBool::new(true),
+            network,
+            _dead_end: dead_end,
         }))
+    }
+
+    /// Whether the settings or the VPN changed so that the engine has to start anew.
+    pub fn outdated(&self) -> bool {
+        Network::now(&self.settings.read()) != self.network
+    }
+
+    /// Nothing goes out until the chosen VPN or proxy is there.
+    pub fn blocked(&self) -> bool {
+        self.network.route == Route::Blocked
+    }
+
+    pub fn route(&self) -> &Route {
+        &self.network.route
+    }
+
+    /// Takes out what the user was in the middle of, for the next engine. The old one must be
+    /// gone before the next starts, or its sockets would still hold the port.
+    pub fn leave(&self) -> Unfinished {
+        Unfinished {
+            pending: std::mem::take(&mut *self.pending.lock()),
+            scheduled: *self.scheduled.lock(),
+            in_progress: std::mem::take(&mut *self.in_progress.lock()),
+        }
+    }
+
+    pub fn take_over(&self, u: Unfinished) {
+        *self.pending.lock() = u.pending;
+        *self.scheduled.lock() = u.scheduled;
+        *self.in_progress.lock() = u.in_progress;
     }
 
     pub fn listen_port(&self) -> Option<u16> {
@@ -275,11 +422,17 @@ impl Engine {
         if !new.folder.is_absolute() {
             bail!("the download folder must be a full path");
         }
+        if new.route == RouteKind::Proxy {
+            proxy_url(&new)?;
+        }
         let l = limits(&new);
         self.session.ratelimits.set_download_bps(l.download_bps);
         self.session.ratelimits.set_upload_bps(l.upload_bps);
         settings::save(&self.data_dir.join("settings.json"), &new)?;
-        *self.settings.write() = new;
+        let old = std::mem::replace(&mut *self.settings.write(), new);
+        if old.max_active != self.settings.read().max_active {
+            self.recount.store(true, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -290,8 +443,12 @@ impl Engine {
     /// takes; drop the future to give up.
     pub async fn preview(&self, source: &str) -> anyhow::Result<Preview> {
         let list = match classify(source)? {
+            Source::Magnet(_) if self.blocked() => bail!(BLOCKED),
             Source::Magnet(m) => self.ask_peers(m).await?,
-            Source::Web(u) => read_torrent(&self.session, download(&u).await?).await?,
+            Source::Web(u) => {
+                let client = self.network.route.client()?;
+                read_torrent(&self.session, download(&client, &u).await?).await?
+            }
             Source::File(p) => {
                 let bytes = read_file(&p)
                     .await
@@ -311,6 +468,7 @@ impl Engine {
                 size: f.len,
                 have: 0,
                 included: true,
+                risk: risk(&f.filename.to_pathbuf()),
             })
             .collect::<Vec<_>>();
         let subfolder = list
@@ -417,8 +575,9 @@ impl Engine {
             (p.torrent.clone(), p.peers.clone(), p.subfolder.clone())
         };
         let target = folder.join(subfolder);
+        let queued = !paused && !self.has_room();
         let opts = AddTorrentOptions {
-            paused,
+            paused: paused || queued,
             only_files,
             // Files already there are checked against the torrent and reused.
             overwrite: true,
@@ -438,11 +597,12 @@ impl Engine {
         self.forget_preview(hash);
         match resp {
             AddTorrentResponse::Added(id, _) => {
-                self.meta
-                    .lock()
-                    .entry(hash.to_owned())
-                    .or_default()
-                    .added_at = now();
+                {
+                    let mut g = self.meta.lock();
+                    let m = g.entry(hash.to_owned()).or_default();
+                    m.added_at = now();
+                    m.queued = queued;
+                }
                 self.save_meta();
                 Ok(id)
             }
@@ -529,19 +689,104 @@ impl Engine {
 
     pub async fn pause(&self, id: usize) -> anyhow::Result<()> {
         let h = self.handle(id)?;
-        if h.is_paused() {
+        self.set_queued(&h, false);
+        if matches!(h.stats().state, TorrentStatsState::Paused) {
             return Ok(());
         }
         self.session.pause(&h).await
     }
 
+    /// Starts a torrent, or puts it in the queue when enough of them download already.
     pub async fn resume(&self, id: usize) -> anyhow::Result<()> {
         let h = self.handle(id)?;
+        if !h.stats().finished && h.is_paused() && !self.has_room() {
+            self.set_queued(&h, true);
+            return Ok(());
+        }
+        self.start_now(id).await
+    }
+
+    /// Starts a torrent out of turn.
+    pub async fn start_now(&self, id: usize) -> anyhow::Result<()> {
+        let h = self.handle(id)?;
+        self.set_queued(&h, false);
+        self.moved.lock().insert(id, Instant::now());
         let failed = matches!(h.stats().state, TorrentStatsState::Error);
         if !h.is_paused() && !failed {
             return Ok(());
         }
+        if runs_though_paused(&h) {
+            self.session.pause(&h).await?;
+        }
         self.session.unpause(&h).await
+    }
+
+    fn set_queued(&self, h: &ManagedTorrent, queued: bool) {
+        let hash = h.info_hash().as_string();
+        self.meta.lock().entry(hash).or_default().queued = queued;
+    }
+
+    /// Downloads that take a place: running, and not stuck without anyone to download from.
+    fn places_taken(&self) -> usize {
+        let all: Vec<_> = self
+            .session
+            .with_torrents(|it| it.map(|(id, h)| (id, h.clone())).collect());
+        let mut moved = self.moved.lock();
+        let mut places = 0;
+        for (id, h) in all {
+            let s = h.stats();
+            let checking = matches!(s.state, TorrentStatsState::Initializing { .. });
+            // Paused ones are checked too, but do not go on to download.
+            let running = matches!(s.state, TorrentStatsState::Live) && !s.finished
+                || checking && !h.is_paused();
+            if !running {
+                moved.remove(&id);
+                continue;
+            }
+            let speed = s.live.map_or(0, |l| l.download_speed.as_bytes());
+            let last = moved.entry(id).or_insert_with(Instant::now);
+            if speed > 0 || checking {
+                *last = Instant::now();
+            }
+            places += usize::from(last.elapsed() < STUCK);
+        }
+        places
+    }
+
+    fn has_room(&self) -> bool {
+        let max = self.settings.read().max_active as usize;
+        max == 0 || self.places_taken() < max
+    }
+
+    /// Starts those whose turn has come, oldest first. Running ones are sent back to the queue
+    /// only after the limit itself was lowered, newest first.
+    async fn follow_queue(&self, snap: &Snapshot) {
+        let max = self.settings.read().max_active as usize;
+        let oldest_first = || snap.torrents.iter().rev();
+        if self.recount.swap(false, Ordering::Relaxed) && max > 0 {
+            let running = oldest_first().filter(|t| t.state == State::Downloading);
+            for t in running.skip(max) {
+                if let Ok(h) = self.handle(t.id)
+                    && self.session.pause(&h).await.is_ok()
+                {
+                    self.set_queued(&h, true);
+                }
+            }
+            return;
+        }
+        // Everything was on the disk already, so there is no turn to wait for.
+        let complete = |t: &&Torrent| {
+            t.state == State::Done && self.meta.lock().get(&t.hash).is_some_and(|m| m.queued)
+        };
+        let waiting = oldest_first().filter(|t| t.state == State::Queued);
+        for t in oldest_first().filter(complete).chain(waiting) {
+            if t.state == State::Queued && !self.has_room() {
+                break;
+            }
+            if let Err(e) = self.start_now(t.id).await {
+                tracing::warn!("cannot start {}: {e:#}", t.name);
+            }
+        }
     }
 
     pub async fn set_all_paused(&self, paused: bool) {
@@ -576,6 +821,7 @@ impl Engine {
             .delete(TorrentIdOrHash::Id(id), delete_files)
             .await?;
         self.in_progress.lock().remove(&id);
+        self.moved.lock().remove(&id);
         self.forget_meta(&hash);
         if delete_files {
             finish_deleting(&root, files).await?;
@@ -641,7 +887,7 @@ impl Engine {
                 .update_only_files(&h, &only.into_iter().collect())
                 .await?;
         }
-        self.resume(id).await?;
+        self.start_now(id).await?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         Ok(self.streams.url(id, file, &name))
     }
@@ -658,6 +904,8 @@ impl Engine {
             down: torrents.iter().map(|t| t.down).sum(),
             up: torrents.iter().map(|t| t.up).sum(),
             slow: self.settings.read().slow,
+            port: self.listen_port(),
+            blocked: self.blocked(),
             torrents,
         }
     }
@@ -673,14 +921,24 @@ impl Engine {
             TorrentStatsState::Paused if s.finished => State::Done,
             TorrentStatsState::Paused => State::Paused,
         };
-        let (uploaded, added_at, finished_at, shared) = {
+        let (uploaded, added_at, finished_at, shared, queued) = {
             let mut g = self.meta.lock();
             let m = g.entry(hash.clone()).or_default();
             if s.finished && m.finished_at.is_none() {
                 m.finished_at = Some(now());
             }
             let uploaded = m.track_upload(s.uploaded_bytes);
-            (uploaded, m.added_at, m.finished_at, m.shared.is_some())
+            (
+                uploaded,
+                m.added_at,
+                m.finished_at,
+                m.shared.is_some(),
+                m.queued,
+            )
+        };
+        let state = match state {
+            State::Paused if queued => State::Queued,
+            s => s,
         };
         // There is nothing to download here: if pieces are missing, the originals changed.
         let changed = shared && !s.finished && matches!(state, State::Downloading | State::Paused);
@@ -692,7 +950,8 @@ impl Engine {
         } else {
             (state, s.error.map(|e| first_line(&e)))
         };
-        let map = (!s.finished && matches!(state, State::Downloading | State::Paused))
+        let unfinished = matches!(state, State::Downloading | State::Paused | State::Queued);
+        let map = (!s.finished && unfinished)
             .then(|| self.cells(h, ROW_CELLS))
             .flatten();
         let live = s.live.as_ref();
@@ -750,6 +1009,7 @@ impl Engine {
                     size: f.len,
                     have: progress.get(i).copied().unwrap_or(0),
                     included: only.as_ref().is_none_or(|o| o.contains(&i)),
+                    risk: risk(&f.relative_filename),
                 })
                 .collect();
             (
@@ -820,6 +1080,12 @@ impl Engine {
             if t.shared && t.state == State::Error && self.pause(t.id).await.is_err() {
                 continue;
             }
+            if let Ok(h) = self.handle(t.id)
+                && runs_though_paused(&h)
+                && let Err(e) = self.session.pause(&h).await
+            {
+                tracing::warn!("cannot pause {}: {e:#}", t.name);
+            }
             match t.state {
                 State::Downloading => {
                     self.in_progress.lock().insert(t.id);
@@ -830,6 +1096,7 @@ impl Engine {
                         name: t.name.clone(),
                     });
                     self.save_meta();
+                    self.mark_downloaded(t.id);
                 }
                 _ => {}
             }
@@ -841,7 +1108,35 @@ impl Engine {
                 tracing::warn!("cannot stop seeding {}: {e:#}", t.name);
             }
         }
+        self.follow_queue(snap).await;
         events
+    }
+
+    /// Lets the system know that the finished files came from the internet.
+    pub fn mark_downloaded(&self, id: usize) {
+        let Ok(h) = self.handle(id) else { return };
+        if self.shared.read().contains_key(&h.info_hash().as_string()) {
+            return;
+        }
+        let root = h.output_folder().to_path_buf();
+        let have = h.stats().file_progress;
+        let files = h.with_metadata(|m| {
+            let all = m.file_infos.iter().enumerate();
+            all.filter(|(i, f)| {
+                f.len > 0 && !f.attrs.padding && have.get(*i).is_some_and(|n| *n >= f.len)
+            })
+            .map(|(_, f)| root.join(&f.relative_filename))
+            .collect::<Vec<_>>()
+        });
+        let Ok(files) = files else { return };
+        tokio::task::spawn_blocking(move || {
+            for f in files {
+                // Some drives, such as FAT32 sticks, have no place for the mark.
+                if let Err(e) = safety::mark_downloaded(&f) {
+                    tracing::debug!("{} is not marked: {e}", f.display());
+                }
+            }
+        });
     }
 
     pub fn save_meta(&self) {
@@ -856,6 +1151,12 @@ impl Engine {
         self.save_meta();
         self.session.stop().await;
     }
+}
+
+/// A pause at the very end of checking the files gets lost in the engine: it notes the pause
+/// and starts the torrent all the same.
+fn runs_though_paused(h: &ManagedTorrent) -> bool {
+    h.is_paused() && matches!(h.stats().state, TorrentStatsState::Live)
 }
 
 fn limits(s: &Settings) -> LimitsConfig {
@@ -928,6 +1229,11 @@ async fn finish_deleting(root: &Path, mut files: Vec<PathBuf>) -> anyhow::Result
     bail!("some files are in use by another program and were not deleted: {name}")
 }
 
+/// A download that has got nothing for this long gives up its place to the next one.
+const STUCK: Duration = Duration::from_secs(60);
+
+pub const BLOCKED: &str = "the VPN or proxy is off, nothing was sent";
+
 /// A torrent file with a million pieces is 20 MB. Anything far beyond is not a torrent.
 const MAX_TORRENT_FILE: u64 = 64 * 1024 * 1024;
 
@@ -944,12 +1250,7 @@ async fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Like `read_file`, for a web link: it may lead to something huge, or never end.
-async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Roy/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
-        .build()?;
+async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     let mut resp = client.get(url).send().await?.error_for_status()?;
     let mut bytes = Vec::new();
     while let Some(part) = resp.chunk().await? {

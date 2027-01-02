@@ -49,6 +49,9 @@
   <button role="menuitem" onclick={act(() => store.toggle(items))}>
     {on ? (one?.state === 'seeding' ? t.stopSeeding : t.pause) : one?.state === 'done' ? t.seed : t.resume}
   </button>
+  {#if one?.state === 'queued'}
+    <button role="menuitem" onclick={act(() => store.run(api.startNow(one.id)))}>{t.startNow}</button>
+  {/if}
   {#if one}
     <button role="menuitem" onclick={act(() => store.run(api.reveal(one.id)))}>{t.openFolder}</button>
     <button role="menuitem" onclick={act(() => store.copyMagnet(one.id))}>{t.copyMagnet}</button>

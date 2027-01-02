@@ -2,11 +2,21 @@
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RouteKind {
+    #[default]
+    Direct,
+    Vpn,
+    Proxy,
+}
 
 /// Speeds are bytes per second; 0 means "no limit".
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,6 +39,17 @@ pub struct Settings {
     /// 0 picks a free port on every start.
     pub port: u16,
     pub upnp: bool,
+    /// How many downloads run at once; the rest wait their turn. 0 means all of them.
+    pub max_active: u32,
+    /// Keep the computer from falling asleep while something downloads.
+    pub stay_awake: bool,
+    /// Go out directly, only through the interface `vpn`, or only through the SOCKS5 `proxy`.
+    pub route: RouteKind,
+    pub vpn: String,
+    /// "host:port"
+    pub proxy: String,
+    pub proxy_user: String,
+    pub proxy_pass: String,
     pub keep_in_tray: bool,
     pub notify: bool,
     pub check_updates: bool,
@@ -53,6 +74,13 @@ impl Default for Settings {
             seed_ratio: 0.0,
             port: 0,
             upnp: true,
+            max_active: 0,
+            stay_awake: false,
+            route: RouteKind::Direct,
+            vpn: String::new(),
+            proxy: String::new(),
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
             keep_in_tray: true,
             notify: true,
             check_updates: true,
@@ -96,6 +124,8 @@ pub struct Meta {
     pub uploaded_before: u64,
     /// The engine's counter when we last looked.
     pub uploaded_now: u64,
+    /// Paused by Roy, not by the user, until one of the running downloads is done.
+    pub queued: bool,
 }
 
 impl Meta {
@@ -124,11 +154,24 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     })
 }
 
-/// Write to a temporary file, then rename, so a crash never leaves half a file.
+/// Write to a temporary file, then rename, so a crash never leaves half a file. Losing the
+/// settings would also lose "only through a VPN", so wait until the bytes are on the disk.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    write_private(&tmp, &serde_json::to_vec_pretty(value)?)?;
     fs::rename(tmp, path)
+}
+
+/// Readable by this user only. The settings may hold a proxy password.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _ = fs::remove_file(path);
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut file = o.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -184,6 +227,20 @@ mod tests {
         fs::write(&p, b"{ nope").unwrap();
         assert_eq!(load::<Settings>(&p), Settings::default());
         assert!(dir.path().join("settings.broken").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_reads_the_proxy_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        fs::write(&p, "{}").unwrap(); // left open to everyone by an older version
+        save(&p, &Settings::default()).unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

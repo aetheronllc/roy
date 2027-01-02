@@ -32,6 +32,8 @@ there is a new version, and you can turn that off.
 - Watch video while it downloads, in the player you already use
 - Share your own files: drop a folder, get a link. Roy only reads them, never changes or deletes
 - Slow mode: one click to leave the connection to others, or by the clock, with limits you choose
+- Goes online only through your VPN or a SOCKS5 proxy, if you say so, and stops when it is gone
+- Downloads take turns when there are many. Can start with the computer and keep it awake
 - Shows free space before a download, and says when it will not fit
 - DHT, UDP and HTTP trackers, µTP, UPnP, local peers
 - Keeps going in the tray, tells you when a download is done, can stop seeding at a ratio
@@ -52,6 +54,19 @@ The builds are not signed with a paid certificate, so the system asks once:
 - **Windows**: in the SmartScreen window choose *More info*, then *Run anyway*.
 - **macOS**: after the first launch is blocked, open System Settings, *Privacy & Security*, and
   choose *Open Anyway*.
+
+## Only through a VPN or a proxy
+
+Settings, *Network*. The rule is "this way or not at all":
+
+- **VPN**: every connection is tied to the VPN's network interface. When it disappears, Roy stops
+  and says so, and goes on when it is back. Names of trackers are looked up by the system, so
+  that part is as private as the DNS settings of your VPN.
+- **Proxy** (SOCKS5): everything goes through it, looking up names included. What a proxy cannot
+  carry is switched off: DHT, UDP trackers, µTP and incoming connections. Torrents that have only
+  UDP trackers will not find anyone this way.
+
+The proxy password is kept in `settings.json`, which on macOS and Linux only you can read.
 
 ## Keys
 
@@ -81,12 +96,15 @@ cd src-tauri && cargo test
 ```
 
 The tests start a seeder and a tracker on localhost and download from them for real.
-`tests/hostile.rs` opens torrents made to do harm, and `npm run e2e` drives the built app
+`tests/hostile.rs` opens torrents made to do harm, `tests/privacy.rs` checks that nothing goes
+around the VPN or the proxy, and `npm run e2e` drives the built app
 (Linux, needs `tauri-driver`, see the top of `e2e/roy.test.mjs`). `cargo run --example local_swarm` gives you the same swarm to play with.
 
 | Where | What |
 | --- | --- |
 | `src-tauri/src/engine.rs` | Everything about torrents, without a word about windows |
+| `src-tauri/src/net.rs` | The way online: directly, through a VPN, through a proxy |
+| `src-tauri/src/safety.rs` | What in a torrent is safe to open and what deserves a warning |
 | `src-tauri/src/stream.rs` | Local server that feeds a file to a player while it downloads |
 | `src-tauri/src/app.rs` | Window, tray, notifications, commands for the interface |
 | `src/` | The interface: Svelte and canvas |
@@ -95,7 +113,9 @@ The tests start a seeder and a tracker on localhost and download from them for r
 
 Torrents and links come from strangers, so Roy treats them that way: names cannot lead out of the
 download folder, sizes are checked before memory is reserved, programs from a torrent are never
-started on a click, and the window cannot load or contact anything outside the app. The server
+started on a click, a program that pretends to be a film is pointed out and not selected, and
+everything downloaded is marked as coming from the internet, so that Windows and macOS check it
+before it first runs. The window cannot load or contact anything outside the app. The server
 that feeds your player listens on 127.0.0.1 only, behind a random address.
 
 Found a hole? Open an issue that says so, without the details, and we will agree on a private way

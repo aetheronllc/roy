@@ -112,6 +112,10 @@
       {:else}
         <span class={['name', { faint: !chosen.has(row.id) }]}><span class="cut" title={name}>{name}</span></span>
       {/if}
+      {#if row.risk}
+        {const what = $derived(row.risk === 'disguised' ? store.t.isDisguised : store.t.isProgram)}
+        <span class={['risk', { bad: row.risk === 'disguised' }]} role="img" aria-label={what} title={what}><Icon name="alert" size={16} /></span>
+      {/if}
       <span class="size num">
         {onopen && !here && row.have > 0 ? percent(row.have, row.size) : size(row.size)}
       </span>
@@ -156,6 +160,12 @@
   }
   .copy:hover {
     color: var(--ink);
+  }
+  .risk {
+    color: var(--muted);
+  }
+  .risk.bad {
+    color: var(--danger);
   }
   .faint,
   .size {

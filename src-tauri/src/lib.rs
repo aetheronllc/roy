@@ -4,7 +4,9 @@
 
 pub mod app;
 pub mod engine;
+pub mod net;
 pub mod pieces;
+pub mod safety;
 pub mod settings;
 pub mod share;
 pub mod storage;

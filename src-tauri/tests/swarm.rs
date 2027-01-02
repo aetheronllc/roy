@@ -1,197 +1,17 @@
 //! End-to-end: a real seeder, a real HTTP tracker and the real engine, all on localhost.
 
+mod common;
+
 use std::{
     collections::HashSet,
-    net::Ipv6Addr,
-    path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{Router, routing::get};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, CreateTorrentOptions, ListenerOptions, Session, SessionOptions,
-    create_torrent, spawn_utils::BlockingSpawner,
-};
-use roy_lib::engine::{Engine, EngineOptions, Event, Snapshot, State, Torrent, has_ipv6};
+use common::{MB, Swarm, noise, read, sha, wait};
+use roy_lib::engine::{Engine, EngineOptions, Event, State};
 use roy_lib::settings::Settings;
-use sha2::{Digest, Sha256};
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const MB: usize = 1024 * 1024;
-
-/// Bytes that do not repeat, so a misplaced piece cannot pass for the right one.
-fn noise(len: usize, mut x: u64) -> Vec<u8> {
-    let mut v = Vec::with_capacity(len + 8);
-    while v.len() < len {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        v.extend_from_slice(&x.to_le_bytes());
-    }
-    v.truncate(len);
-    v
-}
-
-fn sha(b: &[u8]) -> Vec<u8> {
-    Sha256::digest(b).to_vec()
-}
-
-struct Swarm {
-    dir: TempDir,
-    torrent_file: PathBuf,
-    magnet: String,
-    _seeder: Arc<Session>,
-}
-
-impl Swarm {
-    /// Seeds "Album" with the given files.
-    async fn new(files: &[(&str, Vec<u8>)]) -> Self {
-        Self::with_drops(files, 0).await
-    }
-
-    /// The same, but the first few connections to the seeder are cut off.
-    async fn with_drops(files: &[(&str, Vec<u8>)], mut drops: usize) -> Self {
-        // RUST_LOG=librqbit=debug explains a failure.
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
-        let dir = tempfile::tempdir().unwrap();
-        let content = dir.path().join("seed").join("Album");
-        for (name, data) in files {
-            let p = content.join(name);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, data).unwrap();
-        }
-
-        let seeder = Session::new_with_opts(
-            dir.path().join("unused"),
-            SessionOptions {
-                dht: None,
-                disable_local_service_discovery: true,
-                listen: Some(ListenerOptions {
-                    listen_addr: (Ipv6Addr::UNSPECIFIED, 0).into(),
-                    ipv4_only: !has_ipv6(),
-                    ..Default::default()
-                }),
-                ipv4_only: !has_ipv6(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let mut port = seeder.listen_addr().unwrap().port();
-        if drops > 0 {
-            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let behind = std::mem::replace(&mut port, front.local_addr().unwrap().port());
-            tokio::spawn(async move {
-                while let Ok((mut a, _)) = front.accept().await {
-                    if drops > 0 {
-                        drops -= 1;
-                        continue;
-                    }
-                    tokio::spawn(async move {
-                        let mut b = tokio::net::TcpStream::connect(("127.0.0.1", behind)).await?;
-                        tokio::io::copy_bidirectional(&mut a, &mut b).await
-                    });
-                }
-            });
-        }
-
-        // The smallest tracker that works: always answers "the seeder".
-        let mut answer = b"d8:intervali60e5:peers6:\x7f\x00\x00\x01".to_vec();
-        answer.extend_from_slice(&port.to_be_bytes());
-        answer.push(b'e');
-        let tracker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let announce = format!("http://{}/announce", tracker.local_addr().unwrap());
-        let app = Router::new().route("/announce", get(move || async move { answer }));
-        tokio::spawn(async move { axum::serve(tracker, app).await });
-
-        let made = create_torrent(
-            &content,
-            CreateTorrentOptions {
-                name: Some("Album"),
-                piece_length: Some(64 * 1024),
-                trackers: vec![announce.clone()],
-            },
-            &BlockingSpawner::new(1),
-        )
-        .await
-        .unwrap();
-        let bytes = made.as_bytes().unwrap();
-        let magnet = format!(
-            "magnet:?xt=urn:btih:{}&dn=Album&tr={announce}",
-            made.info_hash().as_string()
-        );
-        let torrent_file = dir.path().join("album.torrent");
-        std::fs::write(&torrent_file, &bytes).unwrap();
-
-        let handle = seeder
-            .add_torrent(
-                AddTorrent::from_bytes(bytes),
-                Some(AddTorrentOptions {
-                    overwrite: true,
-                    output_folder: Some(content.to_str().unwrap().into()),
-                    disable_trackers: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap()
-            .into_handle()
-            .unwrap();
-        handle.wait_until_completed().await.unwrap();
-        Self {
-            dir,
-            torrent_file,
-            magnet,
-            _seeder: seeder,
-        }
-    }
-
-    async fn engine(&self) -> Arc<Engine> {
-        Engine::start(EngineOptions {
-            data_dir: self.dir.path().join("data"),
-            default_folder: self.downloads(),
-            public_network: false,
-        })
-        .await
-        .unwrap()
-    }
-
-    fn downloads(&self) -> PathBuf {
-        self.dir.path().join("downloads")
-    }
-
-    fn file(&self) -> &str {
-        self.torrent_file.to_str().unwrap()
-    }
-}
-
-/// Polls like the app does, collecting events, until `ok` holds.
-async fn wait(e: &Engine, what: &str, ok: impl Fn(&Torrent) -> bool) -> (Torrent, Vec<Event>) {
-    let t0 = Instant::now();
-    let mut events = vec![];
-    loop {
-        let snap: Snapshot = e.snapshot();
-        events.extend(e.tick(&snap).await);
-        if let Some(t) = snap.torrents.iter().find(|t| ok(t)) {
-            return (t.clone(), events);
-        }
-        assert!(
-            t0.elapsed() < Duration::from_secs(30),
-            "no {what}: {:#?}",
-            snap.torrents
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-fn read(p: impl AsRef<Path>) -> Vec<u8> {
-    std::fs::read(p.as_ref()).unwrap_or_else(|e| panic!("{}: {e}", p.as_ref().display()))
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_restarts_and_removes() {
@@ -327,7 +147,7 @@ async fn says_when_a_file_cannot_be_deleted() {
     use std::os::windows::fs::OpenOptionsExt;
     let s = Swarm::new(&[("a.bin", noise(MB, 22)), ("dir/b.bin", noise(MB, 23))]).await;
     let e = s.engine().await;
-    let open = |p: &Path| {
+    let open = |p: &std::path::Path| {
         // Reading and writing by others is fine, deleting is not: what most players do.
         std::fs::OpenOptions::new()
             .read(true)
@@ -589,4 +409,160 @@ async fn http_get(url: &str, range: &str) -> (String, Vec<u8>) {
         String::from_utf8_lossy(&all[..cut]).into_owned(),
         all[cut + 4..].to_vec(),
     )
+}
+
+/// Two at a time: the third waits, moves up when a place is free, and can jump the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_take_turns() {
+    let swarms = [
+        Swarm::new(&[("a.bin", noise(6 * MB, 31))]).await,
+        Swarm::new(&[("b.bin", noise(6 * MB, 32))]).await,
+        Swarm::new(&[("c.bin", noise(6 * MB, 33))]).await,
+    ];
+    let e = swarms[0].engine().await;
+    e.set_settings(Settings {
+        down_limit: 2 * MB as u32,
+        max_active: 1,
+        ..e.settings()
+    })
+    .unwrap();
+    let mut ids = vec![];
+    for (i, s) in swarms.iter().enumerate() {
+        let hash = e.preview(s.file()).await.unwrap().hash;
+        let folder = swarms[0].downloads().join(i.to_string());
+        ids.push(e.add(&hash, &folder, None, false).await.unwrap());
+    }
+    let state = |id: usize| {
+        let snap = e.snapshot();
+        snap.torrents.iter().find(|t| t.id == id).unwrap().state
+    };
+    wait(&e, "first", |t| {
+        t.id == ids[0] && t.state == State::Downloading
+    })
+    .await;
+    for id in &ids[1..] {
+        wait(&e, "waiting", |t| t.id == *id && t.state == State::Queued).await;
+    }
+
+    // The user's own pause takes it out of the queue, and resuming puts it back.
+    e.pause(ids[1]).await.unwrap();
+    assert_eq!(state(ids[1]), State::Paused);
+    e.resume(ids[1]).await.unwrap();
+    assert_eq!(state(ids[1]), State::Queued);
+
+    // Out of turn.
+    e.start_now(ids[2]).await.unwrap();
+    wait(&e, "third", |t| {
+        t.id == ids[2] && t.state == State::Downloading
+    })
+    .await;
+    assert_eq!(state(ids[1]), State::Queued);
+
+    wait(&e, "second", |t| {
+        t.id == ids[1] && t.state == State::Downloading
+    })
+    .await;
+    wait(&e, "the end", |t| {
+        t.id == ids[1] && t.state == State::Seeding
+    })
+    .await;
+
+    // What is on the disk already has nothing to wait for.
+    e.remove(ids[1], false).await.unwrap();
+    e.set_settings(Settings {
+        max_active: 1,
+        ..e.settings()
+    })
+    .unwrap();
+    let hash = e.preview(swarms[1].file()).await.unwrap().hash;
+    let folder = swarms[0].downloads().join("1");
+    let id = e.add(&hash, &folder, None, false).await.unwrap();
+    wait(&e, "no wait", |t| t.id == id && t.state == State::Seeding).await;
+}
+
+/// The queue survives a restart, and a lower limit sends the newest back to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_limit_pauses_the_newest() {
+    let swarms = [
+        Swarm::new(&[("a.bin", noise(8 * MB, 34))]).await,
+        Swarm::new(&[("b.bin", noise(8 * MB, 35))]).await,
+    ];
+    let e = swarms[0].engine().await;
+    e.set_settings(Settings {
+        down_limit: MB as u32,
+        ..e.settings()
+    })
+    .unwrap();
+    let mut ids = vec![];
+    for (i, s) in swarms.iter().enumerate() {
+        let hash = e.preview(s.file()).await.unwrap().hash;
+        let folder = swarms[0].downloads().join(i.to_string());
+        ids.push(e.add(&hash, &folder, None, false).await.unwrap());
+        wait(&e, "start", |t| {
+            t.id == ids[i] && t.state == State::Downloading
+        })
+        .await;
+    }
+    e.set_settings(Settings {
+        max_active: 1,
+        ..e.settings()
+    })
+    .unwrap();
+    let queued = |t: &roy_lib::engine::Torrent| t.id == ids[1] && t.state == State::Queued;
+    wait(&e, "queued", queued).await;
+    e.stop().await;
+    drop(e);
+
+    let e = swarms[0].engine().await;
+    wait(&e, "first again", |t| {
+        t.id == ids[0] && t.state == State::Downloading
+    })
+    .await;
+    wait(&e, "still queued", queued).await;
+    e.set_settings(Settings {
+        max_active: 0,
+        ..e.settings()
+    })
+    .unwrap();
+    wait(&e, "both", |t| {
+        t.id == ids[1] && t.state == State::Downloading
+    })
+    .await;
+}
+
+/// Windows asks before it runs a program with this mark.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_are_marked_as_coming_from_the_internet() {
+    let s = Swarm::new(&[("setup.exe", noise(MB, 41)), ("dir/b.bin", noise(MB, 42))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for f in ["setup.exe", "dir/b.bin"] {
+        let f = s.downloads().join("Album").join(f);
+        let mark = read(format!("{}:Zone.Identifier", f.display()));
+        assert!(mark.ends_with(b"ZoneId=3\r\n"), "{}", f.display());
+    }
+    // The mark is beside the contents, so the torrent still checks out after a restart.
+    assert_eq!(read(s.downloads().join("Album/setup.exe")), noise(MB, 41));
+    e.stop().await;
+    drop(e);
+    let e = s.engine().await;
+    wait(&e, "whole", |t| t.id == id && t.state == State::Seeding).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_are_quarantined() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 41)), ("b.bin", noise(MB, 42))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let f = s.downloads().join("Album/a.bin");
+    let mark = xattr::get(f, "com.apple.quarantine").unwrap().unwrap();
+    assert!(mark.ends_with(b";Roy;"));
 }

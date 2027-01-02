@@ -25,10 +25,13 @@
   let list = $state<HTMLElement>()
   let anchor: number | null = null
 
-  const modal = $derived(!!store.adding || !!store.removing || store.settingsOpen || store.sharing !== null)
+  const modal = $derived(!!store.adding || !!store.removing || !!store.settingsTab || store.sharing !== null)
   const filters: Filter[] = ['all', 'active', 'seeding', 'stopped']
   const down = $derived(speedParts(store.down))
   const up = $derived(speedParts(store.up))
+  const blocked = $derived(
+    store.settings?.route === 'vpn' ? t.blockedVpn(store.settings.vpn) : t.blockedProxy,
+  )
   const picked = $derived(store.torrents.filter((x) => store.selected.has(x.id)))
 
   onMount(() => {
@@ -115,7 +118,7 @@
     } else if (cmd && e.code === 'KeyN') {
       if (!modal) store.adding = []
     } else if (cmd && e.code === 'Comma') {
-      if (!modal) store.settingsOpen = true
+      if (!modal) store.settingsTab = 'downloads'
     } else if (modal || menu || cmd) return
     else if (e.key === 'Escape') {
       if (typing) {
@@ -186,15 +189,34 @@
       >
         <Icon name="moon" />{#if store.settings?.slow}<span>{t.slow}</span>{/if}
       </button>
+      {#if store.settings && store.settings.route !== 'direct'}
+        {const via = $derived(store.settings.route === 'vpn' ? `${t.wayVpn}: ${store.settings.vpn}` : t.wayProxy)}
+        <button
+          class={['icon', { off: store.blocked }]}
+          aria-label={store.blocked ? blocked : via}
+          title={store.blocked ? blocked : via}
+          onclick={() => (store.settingsTab = 'network')}
+        >
+          <Icon name="shield" />
+        </button>
+      {/if}
       <button class="icon" aria-label={t.share} title={t.share} onclick={() => (store.sharing = '')}>
         <Icon name="share" />
       </button>
-      <button class="icon" aria-label={t.settings} title={t.settings} onclick={() => (store.settingsOpen = true)}>
+      <button class="icon" aria-label={t.settings} title={t.settings} onclick={() => (store.settingsTab = 'downloads')}>
         <Icon name="gear" />
       </button>
       <button class="btn main" onclick={() => (store.adding = [])}><Icon name="plus" size={18} />{t.add}</button>
     </div>
   </header>
+
+  {#if store.blocked}
+    <div class="blocked" role="status">
+      <Icon name="shield" />
+      <span>{blocked}</span>
+      <button class="link" onclick={() => (store.settingsTab = 'network')}>{t.netSettings}</button>
+    </div>
+  {/if}
 
   {#if store.torrents.length === 0}
     <main class="middle">
@@ -263,7 +285,7 @@
 
   {#if store.adding}<AddSheet />{/if}
   {#if store.removing}<RemoveSheet />{/if}
-  {#if store.settingsOpen}<SettingsSheet />{/if}
+  {#if store.settingsTab}<SettingsSheet />{/if}
   {#if store.sharing !== null}<ShareSheet />{/if}
   {#if menu}<Menu {...menu} onclose={() => (menu = null)} />{/if}
 {/if}
@@ -348,6 +370,22 @@
     padding: 0 14px;
     background: var(--pick);
     font-weight: 540;
+  }
+  .icon.off {
+    color: var(--danger);
+  }
+  .blocked {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 24px;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 9%, transparent);
+  }
+  .blocked span {
+    flex: 1;
+    min-width: 0;
   }
   .split {
     position: relative;

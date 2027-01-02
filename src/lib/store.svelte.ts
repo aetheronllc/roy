@@ -3,6 +3,7 @@ import { assignHues } from './hue'
 import { dicts, pickLang, type Lang } from './i18n'
 import type { Boot, Settings, Snapshot, Torrent } from './types'
 
+export type SettingsTab = 'downloads' | 'speed' | 'network' | 'app'
 export type Filter = 'all' | 'active' | 'seeding' | 'stopped'
 
 /** One half-second of the river at the top: speed per torrent. */
@@ -28,7 +29,10 @@ class Store {
   /** Sources waiting in the "add" sheet. Null: closed; empty: asking for a link. */
   adding = $state.raw<string[] | null>(null)
   removing = $state.raw<number[] | null>(null)
-  settingsOpen = $state(false)
+  /** The open tab of the settings. Null: closed. */
+  settingsTab = $state<SettingsTab | null>(null)
+  port = $state<number | null>(null)
+  blocked = $state(false)
   /** The "share" sheet. Null: closed; empty: asking what to share. */
   sharing = $state<string | null>(null)
   newVersion = $state<string | null>(null)
@@ -36,6 +40,9 @@ class Store {
   systemDark = $state(matchMedia('(prefers-color-scheme: dark)').matches)
 
   private saving = 0
+  private lastSave: Promise<boolean> = Promise.resolve(true)
+  /** What to go back to when a save fails. */
+  private accepted: Settings | null = null
 
   /** Not reactive: the river redraws itself every frame anyway. */
   samples: Sample[] = []
@@ -79,6 +86,8 @@ class Store {
     // The clock may have switched slow mode. While a change of ours is on its way, ours wins.
     if (this.settings && !this.saving && this.settings.slow !== s.slow)
       this.settings = { ...this.settings, slow: s.slow }
+    this.port = s.port
+    this.blocked = s.blocked
     this.down = s.down
     this.up = s.up
     const pick = (k: 'down' | 'up') =>
@@ -115,18 +124,28 @@ class Store {
     }
   }
 
-  async save(patch: Partial<Settings>) {
-    if (!this.settings) return
-    const old = this.settings
-    this.settings = { ...old, ...patch }
+  /**
+   * One at a time and in order: while the engine starts anew, saves wait for it, and an older
+   * one must not land on top of a newer.
+   */
+  save(patch: Partial<Settings>): Promise<boolean> {
+    if (!this.settings) return Promise.resolve(false)
+    this.accepted ??= this.settings
+    const next = (this.settings = { ...this.settings, ...patch })
     this.saving++
-    try {
-      await api.setSettings(this.settings)
-    } catch (e) {
-      this.settings = old
-      this.say(`${this.t.failed}: ${this.explain(e)}`, true)
-    }
-    this.saving--
+    return (this.lastSave = this.lastSave.then(async () => {
+      try {
+        await api.setSettings(next)
+        this.accepted = next
+        return true
+      } catch (e) {
+        this.settings = this.accepted
+        this.say(`${this.t.failed}: ${this.explain(e)}`, true)
+        return false
+      } finally {
+        if (!--this.saving) this.accepted = null
+      }
+    }))
   }
 
   open(sources: string[]) {
@@ -177,13 +196,13 @@ class Store {
 export const isTorrent = (path: string) => /\.torrent$/i.test(path)
 
 export const running = (t: Torrent) =>
-  t.state === 'downloading' || t.state === 'seeding' || t.state === 'checking'
+  ['downloading', 'queued', 'seeding', 'checking'].includes(t.state)
 
 export const finished = (t: Torrent) => t.state === 'seeding' || t.state === 'done'
 
 function bucket(t: Torrent): Exclude<Filter, 'all'> {
   if (t.state === 'seeding') return 'seeding'
-  return t.state === 'downloading' || t.state === 'checking' ? 'active' : 'stopped'
+  return running(t) ? 'active' : 'stopped'
 }
 
 export const store = new Store()

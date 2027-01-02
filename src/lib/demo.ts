@@ -2,7 +2,7 @@
 // without a network. Never part of a release build.
 
 import type { Api } from './api'
-import type { Details, FileRow, PeerRow, Snapshot, Settings, State, Torrent } from './types'
+import type { Link, Details, FileRow, PeerRow, Snapshot, Settings, State, Torrent } from './types'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
@@ -36,6 +36,7 @@ function fake(name: string, total: number, done: number, state: State, base = 0,
     cells, base,
     files: (files ?? [[name, 1]]).map(([path, share], id) => ({
       id, path, size: Math.round(total * share), included: true,
+      risk: /\.\w+\.exe$/.test(path) ? 'disguised' : /\.exe$/.test(path) ? 'program' : null,
       have: Math.round(total * share * (whole ? 1 : Math.min(1, done * (0.5 + rnd())))),
     })),
     t: {
@@ -54,7 +55,7 @@ const fakes: Fake[] = query.has('empty') ? [] : [
     ['Subtitles/English.srt', 0.0003], ['Subtitles/Русский.srt', 0.0002],
   ]),
   fake('Wikipedia, русский раздел, полный архив', 48 * GB, 0.81, 'downloading', 7.2 * MB),
-  fake('debian-13.3.0-amd64-DVD-1.iso', 3.9 * GB, 0.44, 'paused'),
+  fake('debian-13.3.0-amd64-DVD-1.iso', 3.9 * GB, 0.44, query.has('queue') ? 'queued' : 'paused'),
   fake('Blender 5.1 demo files', 1.3 * GB, 1, 'seeding'),
   fake('archlinux-2027.01.01-x86_64.iso', 1.4 * GB, 1, 'seeding'),
   fake('LibreOffice 26.8 Win x86-64.msi', 361 * MB, 1, 'done'),
@@ -107,20 +108,22 @@ function advance(time: number, dt: number) {
 
 const snap = (): Snapshot => {
   const torrents = fakes.map((f) => ({ ...f.t }))
-  return { torrents, down: torrents.reduce((s, t) => s + t.down, 0), up: torrents.reduce((s, t) => s + t.up, 0), slow: settings.slow }
+  return { torrents, down: torrents.reduce((s, t) => s + t.down, 0), up: torrents.reduce((s, t) => s + t.up, 0), slow: settings.slow,
+    port: settings.route === 'proxy' ? null : settings.port || 51413, blocked: query.has('blocked') }
 }
 const find = (id: number) => fakes.find((f) => f.t.id === id)!
 
 let settings: Settings = {
   folder: 'D:\\Загрузки', downLimit: 0, upLimit: 5 * MB, slow: false, slowDown: MB, slowUp: 128 * 1024, slowAuto: query.has('auto'), slowFrom: 540, slowTo: 1080,
-  seedRatio: 2, port: 0, upnp: true, keepInTray: true, notify: true, checkUpdates: true,
+  seedRatio: 2, port: 0, upnp: true, maxActive: query.has('queue') ? 2 : 0, stayAwake: false,
+  route: (query.get('route') ?? 'direct') as Settings['route'], vpn: query.has('route') ? 'wg0' : '', proxy: '', proxyUser: '', proxyPass: '', keepInTray: true, notify: true, checkUpdates: true,
   theme: (query.get('theme') ?? 'system') as Settings['theme'], lang: query.get('lang') ?? '',
 }
 let clock = 0
 let shared = 0
 
 export const demo: Api = {
-  boot: async () => ({ settings, version: '0.2.1', port: 51413, os: 'windows' }),
+  boot: async () => ({ settings, defaults: settings, version: '0.3.0', os: 'windows' }),
   snapshot: async () => snap(),
   details: async (id): Promise<Details> => {
     const f = find(id)
@@ -138,6 +141,10 @@ export const demo: Api = {
       ['Sintel.mkv', 0.94], ['Sintel — director’s commentary.mkv', 0.052], ['Art/Concept 01.png', 0.003],
       ['Art/Concept 02.png', 0.003], ['Subtitles/English.srt', 0.0001], ['Subtitles/Oʻzbekcha.srt', 0.0001], ['Subtitles/Русский.srt', 0.0001],
     ])
+    if (query.has('risky')) f.files.push(
+      { id: 7, path: 'Sintel.mkv.exe', size: 3 * MB, have: 0, included: true, risk: 'disguised' },
+      { id: 8, path: 'Codec/setup.exe', size: 9 * MB, have: 0, included: true, risk: 'program' },
+    )
     return { hash: f.t.hash, name: f.t.name, total: f.t.total, files: f.files, existing: null }
   },
   cancelPreview: async () => {},
@@ -159,14 +166,29 @@ export const demo: Api = {
   },
   shareProgress: async () => [shared * 3.4 * GB, 3.4 * GB],
   cancelShare: async () => {},
-  newVersion: async () => '0.3.0',
+  newVersion: async () => '0.4.0',
   openReleasePage: async () => {},
   setPaused: async (id, paused) => {
     const t = find(id).t
     const whole = t.have >= t.total
     t.state = paused ? (whole ? 'done' : 'paused') : whole ? 'seeding' : 'downloading'
   },
+  startNow: async (id) => void (find(id).t.state = 'downloading'),
   setAllPaused: async () => {},
+  links: async () => {
+    const all: Link[] = [
+      { name: 'AmneziaVPN', v4: '10.8.1.4', vpn: true },
+      { name: 'Ethernet', v4: '192.168.1.20', vpn: false },
+      { name: 'Wi-Fi', v4: '192.168.1.31', vpn: false },
+    ]
+    return query.has('blocked') ? all.slice(1) : all
+  },
+  checkProxy: async () => {
+    await new Promise((r) => setTimeout(r, 500))
+    throw 'the proxy does not answer'
+  },
+  startsAtLogin: async () => false,
+  startAtLogin: async () => {},
   remove: async (id) => void fakes.splice(fakes.findIndex((f) => f.t.id === id), 1),
   selectFiles: async (id, files) => find(id).files.forEach((f) => (f.included = files.includes(f.id))),
   setSettings: async (s) => void (settings = s),

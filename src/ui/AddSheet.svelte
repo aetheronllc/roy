@@ -34,6 +34,14 @@
     if (p) api.conflicts(p.hash, to).then((n) => p === found && to === folder && (existing = n), () => {})
   })
 
+  /** All but the files that pretend to be something else. Null when that is every file. */
+  function sensible(p: Preview): number[] | null {
+    const ok = p.files.filter((f) => f.risk !== 'disguised').map((f) => f.id)
+    return ok.length === p.files.length ? null : ok
+  }
+  const disguised = $derived(found?.files.find((f) => f.risk === 'disguised'))
+  const programs = $derived(!!found?.files.some((f) => f.risk === 'program'))
+
   const isMagnet = $derived(!!source && !/\.torrent$/i.test(source) && !/^https?:/i.test(source))
   const title = $derived(found?.name ?? (source ? nameOf(source) : t.add))
   const picked = $derived(
@@ -58,7 +66,7 @@
       (p) => {
         if (!live) return void api.forgetPreview(p.hash)
         found = p
-        chosen = new Set(p.files.map((f) => f.id))
+        chosen = new Set(sensible(p) ?? p.files.map((f) => f.id))
       },
       (e) => live && (error = untrack(() => store.explain(e))),
     ).finally(() => clearTimeout(timer))
@@ -100,7 +108,7 @@
     for (const s of rest) {
       try {
         const p = await api.preview(s)
-        if (p.existing === null) await api.add(p.hash, folder, null, false)
+        if (p.existing === null) await api.add(p.hash, folder, sensible(p), false)
         else api.forgetPreview(p.hash)
       } catch (e) {
         store.say(`${nameOf(s)}: ${store.explain(e)}`, true)
@@ -151,6 +159,8 @@
     </div>
     {#if free !== null && picked > free}<p class="warn" role="status">{t.noSpace(size(picked), size(free))}</p>{/if}
     {#if existing}<p class="warn" role="status">{t.conflict(existing)}</p>{/if}
+    {#if disguised}<p class="warn" role="status">{t.riskDisguised(disguised.path.split('/').pop()!)}</p>
+    {:else if programs}<p class="note" role="status">{t.riskProgram}</p>{/if}
     <div class="bar">
       <span>{t.files(found.files.length)}</span>
       {#if found.files.length > 1}
@@ -242,6 +252,9 @@
   .warn {
     margin-top: 12px;
     color: var(--danger);
+  }
+  .note {
+    margin-top: 12px;
   }
   .path {
     flex: 1;

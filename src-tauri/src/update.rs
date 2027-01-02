@@ -8,16 +8,14 @@ use serde::Deserialize;
 const LATEST: &str = "https://api.github.com/repos/aetheronllc/roy/releases/latest";
 pub const PAGE: &str = "https://github.com/aetheronllc/roy/releases/latest";
 
-pub async fn check() -> anyhow::Result<Option<String>> {
+pub async fn check(client: &reqwest::Client) -> anyhow::Result<Option<String>> {
     #[derive(Deserialize)]
     struct Release {
         tag_name: String,
     }
-    let bytes = reqwest::Client::builder()
-        .user_agent(concat!("Roy/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
-        .build()?
+    let bytes = client
         .get(LATEST)
+        .timeout(Duration::from_secs(20))
         .send()
         .await?
         .error_for_status()?

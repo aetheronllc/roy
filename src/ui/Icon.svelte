@@ -15,6 +15,7 @@
     chevron: 'M8 5l5 5-5 5',
     moon: 'M16 11.6A6.6 6.6 0 1 1 8.4 4a5.3 5.3 0 0 0 7.6 7.6z',
     alert: 'M10 5v6M10 14.2v.3',
+    shield: 'M10 3l6 2.2v4.3c0 3.6-2.4 6.3-6 7.5-3.6-1.2-6-3.9-6-7.5V5.2z',
     check: 'M4.5 10.5l3.7 3.7 7.3-8',
   }
   export type IconName = keyof typeof paths

@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -17,6 +17,7 @@ use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
@@ -25,11 +26,16 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, printable},
-    settings::Settings,
+    engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, Unfinished, printable},
+    net,
+    safety::{plain_folder, safe_to_open},
+    settings::{Settings, write_private},
     share::Progress,
     update,
 };
+
+/// What the system starts Roy with at login.
+const HIDDEN: &str = "--hidden";
 
 type Res<T> = Result<T, String>;
 type EngineResult = Option<Result<Arc<Engine>, String>>;
@@ -61,6 +67,13 @@ impl App {
             .await
             .map_err(|e| e.to_string())?;
         r.clone().expect("waited for it")
+    }
+
+    /// Waits until the engine in use is another one than `old`.
+    async fn replaced(&self, old: &Arc<Engine>) {
+        let mut rx = self.engine.clone();
+        let other = |e: &EngineResult| !matches!(e, Some(Ok(e)) if Arc::ptr_eq(e, old));
+        let _ = rx.wait_for(other).await;
     }
 
     fn engine_now(&self) -> Option<Arc<Engine>> {
@@ -97,8 +110,8 @@ impl Default for Labels {
 #[serde(rename_all = "camelCase")]
 struct Boot {
     settings: Settings,
+    defaults: Settings,
     version: &'static str,
-    port: Option<u16>,
     os: &'static str,
 }
 
@@ -107,8 +120,8 @@ async fn boot(app: State<'_, App>) -> Res<Boot> {
     let e = app.engine().await?;
     Ok(Boot {
         settings: e.settings(),
+        defaults: Settings::default(),
         version: env!("CARGO_PKG_VERSION"),
-        port: e.listen_port(),
         os: std::env::consts::OS,
     })
 }
@@ -130,22 +143,26 @@ fn take_opened(app: State<'_, App>) -> Vec<String> {
 
 #[tauri::command]
 async fn preview(app: State<'_, App>, source: String) -> Res<Preview> {
-    let engine = app.engine().await?;
     let stop = CancellationToken::new();
     if let Some(old) = app.previews.lock().insert(source.clone(), stop.clone()) {
         old.cancel();
     }
-    let wanted = source.clone();
-    // Its own task, so that even a crash on a strange torrent ends in an error message.
-    let mut job = tokio::spawn(async move { engine.preview(&wanted).await });
-    tokio::select! {
-        r = &mut job => {
-            app.previews.lock().remove(&source);
-            r.map_err(|_| "this torrent is damaged".to_string())?.map_err(text)
-        }
-        _ = stop.cancelled() => {
-            job.abort();
-            Err("cancelled".into())
+    loop {
+        let engine = app.engine().await?;
+        let (e, wanted) = (engine.clone(), source.clone());
+        // Its own task, so that even a crash on a strange torrent ends in an error message.
+        let mut job = tokio::spawn(async move { e.preview(&wanted).await });
+        tokio::select! {
+            r = &mut job => {
+                app.previews.lock().remove(&source);
+                return r.map_err(|_| "this torrent is damaged".to_string())?.map_err(text);
+            }
+            // The VPN came or went. Ask again, the new way.
+            _ = app.replaced(&engine) => job.abort(),
+            _ = stop.cancelled() => {
+                job.abort();
+                return Err("cancelled".into());
+            }
         }
     }
 }
@@ -242,6 +259,11 @@ async fn set_paused(app: State<'_, App>, id: usize, paused: bool) -> Res<()> {
 }
 
 #[tauri::command]
+async fn start_now(app: State<'_, App>, id: usize) -> Res<()> {
+    app.engine().await?.start_now(id).await.map_err(text)
+}
+
+#[tauri::command]
 async fn set_all_paused(app: State<'_, App>, paused: bool) -> Res<()> {
     app.engine().await?.set_all_paused(paused).await;
     Ok(())
@@ -270,12 +292,37 @@ async fn set_settings(app: State<'_, App>, settings: Settings) -> Res<()> {
     app.engine().await?.set_settings(settings).map_err(text)
 }
 
+/// Interfaces a VPN could be behind.
+#[tauri::command]
+async fn links() -> Vec<net::Link> {
+    net::links()
+}
+
+#[tauri::command]
+async fn check_proxy(settings: Settings) -> Res<()> {
+    net::check_proxy(&settings).await.map_err(text)
+}
+
+#[tauri::command]
+fn starts_at_login(handle: AppHandle) -> bool {
+    handle.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command]
+fn start_at_login(handle: AppHandle, on: bool) -> Res<()> {
+    let auto = handle.autolaunch();
+    if on { auto.enable() } else { auto.disable() }.map_err(text)
+}
+
 #[tauri::command]
 async fn reveal(handle: AppHandle, app: State<'_, App>, id: usize) -> Res<()> {
-    let path = app.engine().await?.location(id).map_err(text)?;
+    let engine = app.engine().await?;
+    let path = engine.location(id).map_err(text)?;
     if !path.exists() {
         return Err("the files are no longer there".into());
     }
+    // From there the user can start anything, even before the whole torrent is done.
+    engine.mark_downloaded(id);
     if path.is_dir() && plain_folder(&path) {
         return handle
             .opener()
@@ -312,7 +359,8 @@ async fn open_file(handle: AppHandle, app: State<'_, App>, id: usize, file: usiz
     let dir = handle.path().app_cache_dir().map_err(text)?;
     std::fs::create_dir_all(&dir).map_err(text)?;
     let list = dir.join("play.m3u8");
-    write_private(&list, &playlist(&path, &url)).map_err(text)?;
+    // Private: the address inside gives access to the file.
+    write_private(&list, playlist(&path, &url).as_bytes()).map_err(text)?;
     handle
         .opener()
         .open_path(list.to_string_lossy(), None::<&str>)
@@ -349,7 +397,13 @@ fn take_magnet_links(handle: AppHandle) -> Res<()> {
 }
 
 #[tauri::command]
-fn ready(window: WebviewWindow) -> Res<()> {
+fn ready(window: WebviewWindow, app: State<'_, App>) -> Res<()> {
+    // Started together with the computer: wait in the tray. Without a tray there would be
+    // no way to get to the window.
+    if std::env::args().any(|a| a == HIDDEN) && app.has_tray.load(Ordering::Relaxed) {
+        tracing::info!("started in the tray");
+        return Ok(());
+    }
     window
         .show()
         .and_then(|_| window.set_focus())
@@ -364,44 +418,10 @@ fn show_in_folder(handle: &AppHandle, path: &Path) -> Res<()> {
     handle.opener().reveal_item_in_dir(path).map_err(text)
 }
 
-/// Whether opening this folder just shows what is in it. Torrents name their own folders, and
-/// "Film.app" is a program to macOS, while "Film.{...}" can be anything to Windows.
-fn plain_folder(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    !(cfg!(target_os = "macos") && name.contains('.')) && !name.contains('{')
-}
-
-/// Kinds of files that are only ever shown or played. Everything else, above all anything
-/// that could run, opens as a folder. A list of dangerous kinds would never be complete.
-fn safe_to_open(path: &Path) -> bool {
-    const KINDS: &[&str] = &[
-        "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "wmv", "flv", "mpg",
-        "mpeg", "vob", "ogv", "3gp", "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus",
-        "wav", "wma", "ape", "aiff", "alac", "wv", "mka", "jpg", "jpeg", "png", "gif", "webp",
-        "bmp", "tif", "tiff", "avif", "heic", "txt", "nfo", "srt", "ass", "ssa", "sub", "vtt",
-        "pdf", "epub", "fb2", "mobi", "azw3", "djvu", "cbz", "cbr",
-    ];
-    // Windows drops dots and spaces at the end: "a.exe. " is "a.exe" to it.
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = name.trim_end_matches(['.', ' ']);
-    let kind = name.rsplit_once('.').map(|(_, k)| k.to_lowercase());
-    kind.is_some_and(|k| KINDS.contains(&k.as_str())) && !path.is_symlink()
-}
-
 /// A name with a line break in it must not add lines of its own to the playlist.
 fn playlist(path: &Path, url: &str) -> String {
     let name = printable(&path.file_name().unwrap_or_default().to_string_lossy());
     format!("#EXTM3U\n#EXTINF:-1,{name}\n{url}\n")
-}
-
-/// Readable by this user only: the address inside gives access to the file.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(path);
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    std::io::Write::write_all(&mut o.open(path)?, text.as_bytes())
 }
 
 /// The window shows Roy's own pages and nothing else, whatever gets dropped or clicked.
@@ -533,9 +553,12 @@ fn build_tray(handle: &AppHandle) -> tauri::Result<()> {
 
 /// Sends the list to the UI twice a second while someone can see it, and slows right
 /// down when nobody can.
-async fn ticker(handle: AppHandle, engine: Arc<Engine>) {
+///
+/// Returns when the settings or the VPN changed so that the engine has to start anew.
+async fn ticker(handle: &AppHandle, engine: &Arc<Engine>) {
     let mut ticks = 0u32;
-    loop {
+    let mut awake = None;
+    while !engine.outdated() {
         let visible = handle
             .get_webview_window("main")
             .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
@@ -556,6 +579,14 @@ async fn ticker(handle: AppHandle, engine: Arc<Engine>) {
         if visible {
             let _ = handle.emit("tick", &snap);
         }
+        let busy = engine.settings().stay_awake && !snap.blocked && snap.down > 0;
+        // A pause between two peers is not the end: let go only after a quiet minute.
+        match &mut awake {
+            None if busy => awake = stay_awake().map(|a| (a, Instant::now())),
+            Some((_, last)) if busy => *last = Instant::now(),
+            Some((_, last)) if last.elapsed() > Duration::from_secs(60) => awake = None,
+            _ => {}
+        }
         ticks += 1;
         if ticks.is_multiple_of(60) {
             engine.save_meta();
@@ -564,12 +595,53 @@ async fn ticker(handle: AppHandle, engine: Arc<Engine>) {
     }
 }
 
+/// The computer does not fall asleep until this is dropped. The screen still goes dark.
+fn stay_awake() -> Option<keepawake::KeepAwake> {
+    keepawake::Builder::default()
+        .idle(true)
+        .reason("Downloading")
+        .app_name("Roy")
+        .app_reverse_domain("uz.aetheron.roy")
+        .create()
+        .inspect_err(|e| tracing::info!("cannot keep the computer awake: {e}"))
+        .ok()
+}
+
+/// Runs the engine, and starts it again whenever it has to go out another way.
+async fn run_engine(handle: AppHandle, tx: watch::Sender<EngineResult>, opts: EngineOptions) {
+    let mut unfinished = Unfinished::default();
+    loop {
+        match Engine::start(opts.clone()).await {
+            Ok(engine) => {
+                tracing::info!("the engine runs: {:?}", engine.route());
+                engine.take_over(std::mem::take(&mut unfinished));
+                let _ = tx.send(Some(Ok(engine.clone())));
+                ticker(&handle, &engine).await;
+                tracing::info!("the settings or the network changed, starting the engine anew");
+                let _ = tx.send(None); // commands wait for the next one
+                engine.stop().await;
+                unfinished = engine.leave();
+            }
+            Err(e) => {
+                tracing::error!("engine did not start: {e:#}");
+                let _ = tx.send(Some(Err(text(e))));
+                // Keep the channel open so the UI can read the error.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// Looks for a newer version soon after the start and then twice a day.
-async fn watch_updates(handle: AppHandle, engine: Arc<Engine>) {
+async fn watch_updates(handle: AppHandle) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
-        if engine.settings().check_updates {
-            match update::check().await {
+        let engine = handle.state::<App>().engine().await;
+        if let Ok(e) = engine
+            && e.settings().check_updates
+            && let Ok(client) = e.route().client()
+        {
+            match update::check(&client).await {
                 Ok(Some(v)) => {
                     *handle.state::<App>().update.lock() = Some(v);
                     let _ = handle.emit("update", ());
@@ -612,6 +684,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![HIDDEN]),
+        ))
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_state_flags(
@@ -646,10 +722,15 @@ pub fn run() {
             open_release_page,
             add,
             set_paused,
+            start_now,
             set_all_paused,
             remove,
             select_files,
             set_settings,
+            links,
+            check_proxy,
+            starts_at_login,
+            start_at_login,
             reveal,
             copy_text,
             open_file,
@@ -679,21 +760,8 @@ pub fn run() {
             }
 
             let opts = engine_options(&handle)?;
-            tauri::async_runtime::spawn(async move {
-                match Engine::start(opts).await {
-                    Ok(engine) => {
-                        let _ = tx.send(Some(Ok(engine.clone())));
-                        tokio::spawn(watch_updates(handle.clone(), engine.clone()));
-                        ticker(handle, engine).await;
-                    }
-                    Err(e) => {
-                        tracing::error!("engine did not start: {e:#}");
-                        let _ = tx.send(Some(Err(text(e))));
-                        // Keep the channel open so the UI can read the error.
-                        std::future::pending::<()>().await;
-                    }
-                }
-            });
+            tauri::async_runtime::spawn(run_engine(handle.clone(), tx, opts));
+            tauri::async_runtime::spawn(watch_updates(handle));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -810,7 +878,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("play.m3u8");
         std::fs::write(&p, "old and readable").unwrap();
-        write_private(&p, "x").unwrap();
+        write_private(&p, b"x").unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600

@@ -21,6 +21,7 @@
     {
       checking: t.sChecking,
       downloading: eta ? t.left(eta) : item.peers ? t.sDownloading : t.sSearching,
+      queued: t.sQueued,
       seeding: t.sSeeding,
       paused: t.sPaused,
       done: t.sDone,
@@ -55,7 +56,7 @@
   <div class="body">
     <div class="name cut" title={item.name}>{item.name}</div>
     {#if item.map}
-      <Ribbon map={item.map} {color} dim={!on} />
+      <Ribbon map={item.map} {color} dim={!on || item.state === 'queued'} />
     {:else if item.state === 'checking'}
       <div class="bar"><i style:width={percent(item.have, item.total)}></i></div>
     {:else}

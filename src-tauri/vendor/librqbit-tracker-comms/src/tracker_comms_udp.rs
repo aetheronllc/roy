@@ -279,7 +279,12 @@ impl UdpTrackerClient {
                 },
             )
         };
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        // Roy: on Windows one socket cannot be tied to an interface for both IPv4 and IPv6.
+        let addr = if cfg!(windows) && bind_device.is_some() {
+            SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
         // Roy: systems with IPv6 switched off cannot open an IPv6 socket at all.
         let sock = bind(addr)
             .or_else(|e| {

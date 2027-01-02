@@ -3,7 +3,10 @@
 //! It listens on 127.0.0.1 only, and every URL carries a random token, so other
 //! programs and web pages cannot guess their way to the files.
 
-use std::{io::SeekFrom, sync::Arc};
+use std::{
+    io::SeekFrom,
+    sync::{Arc, Weak},
+};
 
 use axum::{
     Router,
@@ -20,10 +23,18 @@ use tokio_util::io::ReaderStream;
 
 pub struct StreamServer {
     base: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StreamServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Ctx {
-    session: Arc<Session>,
+    /// Weak, because a player may keep its connection long after the engine is gone.
+    session: Weak<Session>,
     token: String,
 }
 
@@ -35,15 +46,16 @@ impl StreamServer {
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let base = format!("http://{}/{token}", listener.local_addr()?);
+        let session = Arc::downgrade(&session);
         let app = Router::new()
             .route("/{token}/{torrent}/{file}/{name}", get(serve))
             .with_state(Arc::new(Ctx { session, token }));
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 tracing::error!("stream server stopped: {e}");
             }
         });
-        Ok(Self { base })
+        Ok(Self { base, task })
     }
 
     pub fn url(&self, torrent: usize, file: usize, name: &str) -> String {
@@ -60,7 +72,8 @@ async fn serve(
     if token != ctx.token {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(handle) = ctx.session.get(TorrentIdOrHash::Id(torrent)) else {
+    let session = ctx.session.upgrade();
+    let Some(handle) = session.and_then(|s| s.get(TorrentIdOrHash::Id(torrent))) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let files = handle.with_metadata(|m| m.file_infos.len()).unwrap_or(0);

@@ -137,6 +137,25 @@ async fn udp_tracker_to_socket_addrs(
     Ok(res)
 }
 
+/// Roy: how trackers may be reached, for the whole process.
+#[derive(Clone)]
+pub struct TrackerPolicy {
+    /// UDP trackers cannot be reached through a SOCKS proxy the engine has. Asking them directly
+    /// would tell them the very address the proxy is there to hide.
+    pub udp: bool,
+    /// Used for HTTP trackers instead of the client the session made.
+    pub http: Option<reqwest::Client>,
+}
+
+static POLICY: std::sync::RwLock<TrackerPolicy> = std::sync::RwLock::new(TrackerPolicy {
+    udp: true,
+    http: None,
+});
+
+pub fn set_tracker_policy(policy: TrackerPolicy) {
+    *POLICY.write().unwrap_or_else(|e| e.into_inner()) = policy;
+}
+
 impl TrackerComms {
     // TODO: fix too many args
     #[allow(clippy::too_many_arguments)]
@@ -150,11 +169,13 @@ impl TrackerComms {
         reqwest_client: reqwest::Client,
         udp_client: UdpTrackerClient,
     ) -> Option<BoxStream<'static, SocketAddr>> {
+        let policy = POLICY.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let reqwest_client = policy.http.unwrap_or(reqwest_client);
         let trackers = trackers
             .into_iter()
             .filter_map(|t| match t.scheme() {
                 "http" | "https" => Some(SupportedTracker::Http(t)),
-                "udp" => Some(SupportedTracker::Udp(t)),
+                "udp" if policy.udp => Some(SupportedTracker::Udp(t)),
                 _ => {
                     debug!("unsupported tracker URL: {}", t);
                     None

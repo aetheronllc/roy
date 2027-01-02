@@ -1,6 +1,6 @@
 // Mirrors the structs in src-tauri/src/engine.rs and settings.rs.
 
-export type State = 'checking' | 'downloading' | 'seeding' | 'paused' | 'done' | 'error'
+export type State = 'checking' | 'downloading' | 'queued' | 'seeding' | 'paused' | 'done' | 'error'
 
 export interface Torrent {
   id: number
@@ -28,6 +28,10 @@ export interface Snapshot {
   down: number
   up: number
   slow: boolean
+  /** Where peers connect to. Null while nobody can. */
+  port: number | null
+  /** The chosen VPN or proxy is missing, so nothing goes out. */
+  blocked: boolean
 }
 
 export interface FileRow {
@@ -36,6 +40,8 @@ export interface FileRow {
   size: number
   have: number
   included: boolean
+  /** A program, or one that pretends to be something else. */
+  risk: 'program' | 'disguised' | null
 }
 
 export interface PeerRow {
@@ -77,6 +83,14 @@ export interface Settings {
   seedRatio: number
   port: number
   upnp: boolean
+  /** 0: no limit. */
+  maxActive: number
+  stayAwake: boolean
+  route: 'direct' | 'vpn' | 'proxy'
+  vpn: string
+  proxy: string
+  proxyUser: string
+  proxyPass: string
   keepInTray: boolean
   notify: boolean
   checkUpdates: boolean
@@ -86,9 +100,17 @@ export interface Settings {
 
 export interface Boot {
   settings: Settings
+  defaults: Settings
   version: string
-  port: number | null
   os: string
+}
+
+/** A network interface that is up. */
+export interface Link {
+  name: string
+  v4: string | null
+  /** By its name, a VPN. */
+  vpn: boolean
 }
 
 export interface Labels {

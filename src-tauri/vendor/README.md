@@ -9,5 +9,8 @@ with a `Roy:` comment. Drop a folder and its `[patch.crates-io]` line once the f
 - File names are checked after decoding. Names that Windows reads as another drive, a device or
   a hidden stream of a file are refused there: `C:x.exe` used to escape the download folder.
 
-`librqbit-tracker-comms`: when an IPv6 socket cannot be opened, `UdpTrackerClient::new` falls
+`librqbit-dualstack-sockets`: sockets can be tied to a network interface on Windows too.
+
+`librqbit-tracker-comms`: UDP trackers can be switched off, and HTTP trackers asked through a client
+of Roy's, so that nothing goes around a VPN or a proxy. Also, when an IPv6 socket cannot be opened, `UdpTrackerClient::new` falls
 back to IPv4. Without it the engine does not start on systems with IPv6 switched off.

@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -37,6 +38,12 @@ function setSettings(s) {
   mkdirSync(data, { recursive: true })
   writeFileSync(join(data, 'settings.json'), JSON.stringify({ folder: downloads, lang: 'en', upnp: false, ...s }))
 }
+/** Saving takes a moment while the engine starts anew. */
+async function saved(what) {
+  for (let i = 0; i < 100; i++, await sleep(100))
+    if (Object.entries(what).every(([k, v]) => settings()[k] === v)) return
+  assert.partialDeepStrictEqual(settings(), what)
+}
 const settings = () => JSON.parse(readFileSync(join(data, 'settings.json')))
 
 /** A torrent nobody seeds, with any names we like. */
@@ -54,6 +61,41 @@ const watchErrors = () =>
     addEventListener('error', (e) => window.broken.push(e.message))
     addEventListener('unhandledrejection', (e) => window.broken.push(String(e.reason)))
   })
+
+/** Clicks the checkbox or radio button with this text beside it. */
+const tick = (label) =>
+  roy.until(label, (label) => {
+    const l = [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes(label))
+    l?.querySelector('input').click()
+    return !!l
+  }, label)
+
+async function openSettings(tab) {
+  await roy.click('Settings')
+  await roy.click(tab)
+}
+
+async function closeSheet() {
+  await roy.key(KEYS.esc)
+  await roy.until('the sheet to close', () => !document.querySelector('dialog'))
+}
+
+/** A pretend VPN. False where we may not make one. */
+function vpn(...args) {
+  const root = process.getuid() === 0 ? [] : ['sudo', '-n']
+  const [cmd, ...rest] = [...root, 'ip', ...args]
+  try {
+    execFileSync(cmd, rest, { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+const vpnUp = () =>
+  vpn('link', 'add', 'vpn-roy', 'type', 'veth', 'peer', 'name', 'vpn-peer') &&
+  vpn('addr', 'add', '10.99.7.2/24', 'dev', 'vpn-roy') &&
+  vpn('link', 'set', 'vpn-peer', 'up') &&
+  vpn('link', 'set', 'vpn-roy', 'up')
 
 async function addLink(link) {
   await roy.click('Add torrent')
@@ -73,6 +115,7 @@ before(async () => {
         `<script>window.pwned=1<${'\u2215'}script>.txt`,
         `<svg onload=window.pwned=1>.mkv`,
       ]),
+    '/risky.torrent': () => torrent('Film', ['Film.mkv', 'Film.mkv.exe', 'Codec/setup.exe']),
     '/page.html': () => Buffer.from('<html>hello</html>'),
   }
   web = createServer((q, r) => {
@@ -90,6 +133,7 @@ after(async () => {
   driver?.kill()
   swarm?.kill()
   web?.close()
+  vpn('link', 'del', 'vpn-roy')
   await sleep(500)
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
 })
@@ -246,7 +290,7 @@ test('free space is shown before a download', async () => {
 })
 
 test('slow mode follows the clock', async () => {
-  await roy.click('Settings')
+  await openSettings('Speed')
   const set = (label, v) =>
     roy.js((label, v) => {
       const i = document.querySelector(`dialog input[aria-label="${label}"]`)
@@ -254,17 +298,99 @@ test('slow mode follows the clock', async () => {
       i.dispatchEvent(new Event('change', { bubbles: true }))
     }, label, v)
   const clock = (add) => new Date(Date.now() + add * 60_000).toTimeString().slice(0, 5)
-  await roy.js(() => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('on a schedule')).querySelector('input').click())
+  await tick('on a schedule')
   await roy.until('the hours', () => document.querySelector('dialog input[type=time]'))
   await set('Hours 1', clock(-60))
   await sleep(300)
   await set('Hours 2', clock(60))
   await roy.key(KEYS.esc)
   await roy.until('slow mode', () => document.querySelector('.slow').getAttribute('aria-pressed') === 'true')
-  await roy.click('Settings')
-  await roy.js(() => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('on a schedule')).querySelector('input').click())
+  await openSettings('Speed')
+  await tick('on a schedule')
   await roy.key(KEYS.esc)
   await roy.until('full speed', () => document.querySelector('.slow').getAttribute('aria-pressed') === 'false')
+})
+
+test('a program that pretends to be a film is pointed out and left out', async () => {
+  await addLink(`${webUrl}/risky.torrent`)
+  await roy.sees('“Film.mkv.exe” is a program that pretends')
+  const chosen = await roy.js(() =>
+    Object.fromEntries([...document.querySelectorAll('.tree input')].map((i) => [i.ariaLabel, i.checked])),
+  )
+  assert.deepEqual(chosen, { Codec: true, 'setup.exe': true, 'Film.mkv': true, 'Film.mkv.exe': false })
+  await roy.shot('risky')
+  await closeSheet()
+})
+
+test('only through a proxy: checked first, then on', async () => {
+  const proxy = createNetServer((c) => c.once('data', () => c.write(Buffer.from([5, 0]))).on('error', () => {}))
+  await new Promise((ok) => proxy.listen(0, '127.0.0.1', ok))
+  const { port } = proxy.address()
+  const address = 'dialog input[placeholder="127.0.0.1:1080"]'
+  await openSettings('Network')
+  await tick('Only through a proxy')
+  await roy.sees('Not turned on yet')
+  await roy.type(address, 'nonsense')
+  await roy.click('Check and turn on')
+  await roy.sees('the proxy address needs a port')
+  assert.equal(settings().route ?? 'direct', 'direct')
+  await roy.type(address, `127.0.0.1:${port}`)
+  await roy.click('Check and turn on')
+  await roy.sees('Everything goes through this proxy')
+  await saved({ route: 'proxy' })
+  await roy.gone('Port for incoming connections')
+  await closeSheet()
+  await roy.click('Only through a proxy') // the shield
+  await tick('Directly')
+  await roy.sees('Port for incoming connections')
+  await closeSheet()
+  await roy.until('no shield', () => !document.querySelector('.tools [aria-label^="Only through"]'))
+  proxy.close()
+})
+
+test('only through a VPN: stops without it, goes on with it', async (ctx) => {
+  if (!vpnUp()) return ctx.skip('cannot make a network interface here')
+  await openSettings('Network')
+  await tick('Only through a VPN')
+  await roy.until('the VPN', () => document.querySelector('dialog select')?.value === 'vpn-roy')
+  await roy.until('the port', () => /Now \d+/.test(document.querySelector('dialog').innerText))
+  await roy.shot('vpn')
+  await closeSheet()
+  await saved({ route: 'vpn', vpn: 'vpn-roy' })
+
+  vpn('link', 'del', 'vpn-roy')
+  await roy.sees('VPN “vpn-roy” is not connected')
+  await roy.shot('blocked')
+  await addLink(magnet.replace(/btih:\w{6}/, 'btih:000000'))
+  await roy.sees('the VPN or proxy is off')
+  await closeSheet()
+
+  vpnUp()
+  await roy.gone('is not connected')
+  await roy.click('Only through a VPN: vpn-roy')
+  await tick('Directly')
+  await closeSheet()
+  await roy.until('the torrent', () => document.querySelector('[data-id] .state')?.innerText === 'Seeding')
+  vpn('link', 'del', 'vpn-roy')
+})
+
+test('starting at login, and back to the defaults', async () => {
+  const file = [join(home, '.config'), env.XDG_CONFIG_HOME].map((d) => join(d, 'autostart', 'Roy.desktop'))
+  const there = () => file.find(existsSync)
+  await openSettings('App')
+  await tick('Start when I log in')
+  for (let i = 0; i < 50 && !there(); i++) await sleep(100)
+  assert.match(readFileSync(there(), 'utf8'), /--hidden/)
+  await tick('Start when I log in')
+  for (let i = 0; i < 50 && there(); i++) await sleep(100)
+  assert.equal(there(), undefined)
+
+  await tick('Tell me about new versions')
+  await roy.click('Reset')
+  await roy.click('Yes, reset')
+  await roy.until('the default', () => [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes('new versions')).querySelector('input').checked)
+  await closeSheet()
+  await saved({ folder: downloads, lang: 'en', checkUpdates: true, downLimit: 0 })
 })
 
 test('the right-click menu does what it says', async () => {
@@ -313,7 +439,7 @@ test('filters, search and keyboard', async () => {
 
 test('settings apply at once and are saved', async () => {
   await roy.click('Slow mode')
-  await roy.click('Settings')
+  await openSettings('App')
   const choose = (label, v) =>
     roy.js((label, v) => {
       const s = [...document.querySelectorAll('dialog label')].find((l) => l.innerText.includes(label)).querySelector('select')
@@ -326,8 +452,7 @@ test('settings apply at once and are saved', async () => {
   await roy.sees('Настройки')
   await roy.click('Закрыть')
   await roy.sees('Тихий режим')
-  const s = settings()
-  assert.deepEqual([s.slow, s.theme, s.lang, s.folder], [true, 'dark', 'ru', downloads])
+  await saved({ slow: true, theme: 'dark', lang: 'ru', folder: downloads })
 })
 
 test('a restart brings everything back', async () => {

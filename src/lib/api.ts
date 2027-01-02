@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import type { Boot, Details, Labels, Preview, Settings, Snapshot } from './types'
+import type { Boot, Details, Labels, Link, Preview, Settings, Snapshot } from './types'
 
 const tauri = {
   boot: () => invoke<Boot>('boot'),
@@ -23,10 +23,15 @@ const tauri = {
   newVersion: () => invoke<string | null>('new_version'),
   openReleasePage: () => invoke<void>('open_release_page'),
   setPaused: (id: number, paused: boolean) => invoke<void>('set_paused', { id, paused }),
+  startNow: (id: number) => invoke<void>('start_now', { id }),
   setAllPaused: (paused: boolean) => invoke<void>('set_all_paused', { paused }),
   remove: (id: number, deleteFiles: boolean) => invoke<void>('remove', { id, deleteFiles }),
   selectFiles: (id: number, files: number[]) => invoke<void>('select_files', { id, files }),
   setSettings: (settings: Settings) => invoke<void>('set_settings', { settings }),
+  links: () => invoke<Link[]>('links'),
+  checkProxy: (settings: Settings) => invoke<void>('check_proxy', { settings }),
+  startsAtLogin: () => invoke<boolean>('starts_at_login'),
+  startAtLogin: (on: boolean) => invoke<void>('start_at_login', { on }),
   reveal: (id: number) => invoke<void>('reveal', { id }),
   copyText: (text: string) => invoke<void>('copy_text', { text }),
   openFile: (id: number, file: number) => invoke<void>('open_file', { id, file }),
