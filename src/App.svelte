@@ -4,6 +4,8 @@
   import { speedParts } from './lib/format'
   import { isTorrent, running, store, type Filter } from './lib/store.svelte'
   import type { Torrent } from './lib/types'
+  import FeedsSheet from './ui/FeedsSheet.svelte'
+  import ImportSheet from './ui/ImportSheet.svelte'
   import AddSheet from './ui/AddSheet.svelte'
   import Icon from './ui/Icon.svelte'
   import Menu from './ui/Menu.svelte'
@@ -25,7 +27,7 @@
   let list = $state<HTMLElement>()
   let anchor: number | null = null
 
-  const modal = $derived(!!store.adding || !!store.removing || !!store.settingsTab || store.sharing !== null)
+  const modal = $derived(!!store.adding || !!store.removing || !!store.settingsTab || store.feedsOpen || store.importing || store.sharing !== null)
   const filters: Filter[] = ['all', 'active', 'seeding', 'stopped']
   const down = $derived(speedParts(store.down))
   const up = $derived(speedParts(store.up))
@@ -49,6 +51,7 @@
       await Promise.all([
         api.onTick((s) => store.take(s)),
         api.onOpened(opened),
+        api.onTrouble((name, error) => store.say(`${name}: ${store.explain(error)}`, true)),
         api.onUpdate(async () => (store.newVersion = await api.newVersion())),
         api.onDrag((paths) => (dragged = modal ? null : paths), (paths) => !modal && store.drop(paths)),
       ])
@@ -200,6 +203,9 @@
           <Icon name="shield" />
         </button>
       {/if}
+      <button class="icon" aria-label={t.feeds} title={t.feeds} onclick={() => (store.feedsOpen = true)}>
+        <Icon name="feed" />
+      </button>
       <button class="icon" aria-label={t.share} title={t.share} onclick={() => (store.sharing = '')}>
         <Icon name="share" />
       </button>
@@ -224,6 +230,7 @@
       <h1>{dragging ? dropText : t.emptyTitle}</h1>
       <p class="soft">{t.emptyText(mac ? '⌘V' : 'Ctrl+V')}</p>
       <button class="btn" onclick={() => store.pickFiles()}>{t.emptyPick}</button>
+      <button class="link" onclick={() => (store.importing = true)}>{t.importLink}</button>
     </main>
   {:else}
     <div class="split">
@@ -287,6 +294,8 @@
   {#if store.removing}<RemoveSheet />{/if}
   {#if store.settingsTab}<SettingsSheet />{/if}
   {#if store.sharing !== null}<ShareSheet />{/if}
+  {#if store.importing}<ImportSheet />{/if}
+  {#if store.feedsOpen}<FeedsSheet />{/if}
   {#if menu}<Menu {...menu} onclose={() => (menu = null)} />{/if}
 {/if}
 

@@ -20,6 +20,8 @@ use librqbit::{
 };
 use parking_lot::RwLock;
 
+use crate::safety::name_in_torrent;
+
 /// Torrents made from the user's own files: info hash, and the folder the files are in.
 pub type Shared = Arc<RwLock<HashMap<String, PathBuf>>>;
 
@@ -125,7 +127,8 @@ impl TorrentStorage for ReadOnly {
             .file_infos
             .iter()
             .map(|f| {
-                File::open(self.folder.join(&f.relative_filename))
+                // The user's own files have their own names, whatever they look like.
+                File::open(self.folder.join(name_in_torrent(&f.relative_filename)))
                     .ok()
                     .map(Arc::new)
             })

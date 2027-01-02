@@ -566,3 +566,415 @@ async fn downloads_are_quarantined() {
     let mark = xattr::get(f, "com.apple.quarantine").unwrap().unwrap();
     assert!(mark.ends_with(b";Roy;"));
 }
+
+/// The folder is the only thing that changes: progress, number and pause stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_to_another_folder() {
+    let files = [
+        ("01.flac", noise(20 * MB, 81)),
+        ("art/cover.jpg", noise(777, 82)),
+    ];
+    let s = Swarm::new(&files).await;
+    let e = s.engine().await;
+    e.set_settings(Settings {
+        down_limit: 4 * MB as u32,
+        ..e.settings()
+    })
+    .unwrap();
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+
+    // Half way through.
+    let (before, _) = wait(&e, "progress", |t| {
+        t.state == State::Downloading && t.have > 6 * MB as u64
+    })
+    .await;
+    let new = s.dir.path().join("Другая папка");
+    e.move_to(id, &new).unwrap();
+    assert!(e.move_to(id, &new).is_err(), "one at a time");
+    let (t, _) = wait(&e, "moved", |t| {
+        t.moving.is_none() && t.folder == new.join("Album")
+    })
+    .await;
+    assert!(t.id == id && !s.downloads().join("Album").exists());
+    let (t, _) = wait(&e, "goes on", |t| {
+        t.state == State::Downloading && t.have > 0
+    })
+    .await;
+    assert!(t.have >= before.have, "{} < {}", t.have, before.have);
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    assert_eq!(read(new.join("Album/01.flac")), files[0].1);
+
+    // Files of the same name are left alone, and so is the torrent.
+    let taken = s.dir.path().join("taken");
+    std::fs::create_dir_all(taken.join("Album")).unwrap();
+    std::fs::write(taken.join("Album/01.flac"), "mine").unwrap();
+    e.move_to(id, &taken).unwrap();
+    let (_, news) = wait(&e, "gives up", |t| t.moving.is_none()).await;
+    assert_eq!(read(taken.join("Album/01.flac")), b"mine");
+    let mut news = news;
+    while news.is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        news = e.tick(&e.snapshot()).await;
+    }
+    assert!(matches!(&news[0], Event::Trouble { error, .. } if error.contains("01.flac")));
+
+    // A paused one stays paused, also after a restart.
+    e.pause(id).await.unwrap();
+    wait(&e, "pause", |t| t.state == State::Done).await;
+    e.move_to(id, &s.downloads()).unwrap();
+    let home = s.downloads().join("Album");
+    wait(&e, "home", |t| {
+        t.moving.is_none() && t.folder == home && t.state == State::Done
+    })
+    .await;
+    assert!(!new.join("Album").exists());
+    e.stop().await;
+    drop(e);
+    let e = s.engine().await;
+    let (t, _) = wait(&e, "restored", |t| t.state == State::Done).await;
+    assert_eq!(t.folder, home);
+}
+
+/// Killed between taking the torrent out and putting it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_cut_short_is_finished_on_the_next_start() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 83)), ("b.bin", noise(MB, 84))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    let (old, new) = (s.downloads().join("Album"), s.dir.path().join("new/Album"));
+    e.remove(id, false).await.unwrap();
+    e.stop().await;
+    drop(e);
+    // One file is there already, the other is not.
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::rename(old.join("a.bin"), new.join("a.bin")).unwrap();
+    let note = serde_json::json!({
+        "id": id, "hash": p.hash, "folder": new, "from": old, "files": ["a.bin", "b.bin"],
+        "torrent": base64(&read(&s.torrent_file)),
+    });
+    std::fs::write(s.dir.path().join("data/moving.json"), note.to_string()).unwrap();
+    let e = s.engine().await;
+    let (t, _) = wait(&e, "put back", |t| t.state == State::Seeding).await;
+    assert_eq!((t.id, &t.folder), (id, &new));
+    assert!(!s.dir.path().join("data/moving.json").exists());
+}
+
+fn base64(b: &[u8]) -> String {
+    use ::base64::{Engine, prelude::BASE64_STANDARD};
+    BASE64_STANDARD.encode(b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_downloads_go_to_their_folder() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 85))]).await;
+    let e = s.engine().await;
+    let done = s.dir.path().join("done");
+    e.set_settings(Settings {
+        done_folder: done.clone(),
+        ..e.settings()
+    })
+    .unwrap();
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "put away", |t| t.folder == done && t.moving.is_none()).await;
+    assert_eq!(read(done.join("a.bin")), noise(MB, 85));
+    assert!(s.downloads().exists() && !s.downloads().join("a.bin").exists());
+    e.remove(id, true).await.unwrap();
+
+    // Put somewhere else by hand: it stays there.
+    let p = e.preview(s.file()).await.unwrap();
+    let other = s.dir.path().join("other");
+    e.add(&p.hash, &other, None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (t, _) = wait(&e, "stays", |t| t.moving.is_none()).await;
+    assert_eq!(t.folder, other);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_again_and_repairs() {
+    let s = Swarm::new(&[("a.bin", noise(3 * MB, 86)), ("b.bin", noise(MB, 87))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    let f = s.downloads().join("Album/a.bin");
+    let mut bytes = read(&f);
+    bytes[2 * MB..2 * MB + 9].fill(0);
+    std::fs::write(&f, bytes).unwrap();
+    e.recheck(id).await.unwrap();
+    wait(&e, "the damage", |t| t.state == State::Downloading).await;
+    wait(&e, "repair", |t| t.state == State::Seeding).await;
+    assert_eq!(read(f), noise(3 * MB, 86));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trackers_can_be_changed() {
+    let s = Swarm::new(&[("a.bin", noise(MB, 88))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let real = p.hash.clone();
+    let id = e.add(&p.hash, &s.downloads(), None, true).await.unwrap();
+    wait(&e, "pause", |t| t.state == State::Paused).await;
+    let good = e.details(id).unwrap().trackers;
+    assert_eq!(good.len(), 1);
+
+    // Nobody to ask: nothing arrives.
+    e.set_trackers(id, vec![]).await.unwrap();
+    assert!(e.details(id).unwrap().trackers.is_empty());
+    e.resume(id).await.unwrap();
+    wait(&e, "start", |t| t.state == State::Downloading).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(e.snapshot().torrents[0].have, 0);
+
+    for bad in [
+        "nonsense",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://",
+    ] {
+        assert!(e.set_trackers(id, vec![bad.into()]).await.is_err(), "{bad}");
+    }
+    let list = vec![
+        good[0].clone(),
+        " udp://127.0.0.1:1/announce ".into(),
+        good[0].clone(),
+    ];
+    e.set_trackers(id, list).await.unwrap();
+    let (t, _) = wait(&e, "finish", |t| t.state == State::Seeding).await;
+    assert_eq!((t.id, t.hash), (id, real));
+    e.stop().await;
+    drop(e);
+    let e = s.engine().await;
+    wait(&e, "restored", |t| t.state == State::Seeding).await;
+    assert_eq!(
+        e.details(id).unwrap().trackers.len(),
+        2,
+        "kept after a restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_torrent_can_be_slower() {
+    let s = Swarm::new(&[("a.bin", noise(6 * MB, 89))]).await;
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, true).await.unwrap();
+    e.set_limits(id, MB as u32, 0).unwrap();
+    wait(&e, "pause", |t| t.state == State::Paused).await;
+    e.resume(id).await.unwrap();
+    wait(&e, "start", |t| t.have > 0).await;
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait(&e, "still going", |t| {
+        t.have < 5 * MB as u64 && t.state == State::Downloading
+    })
+    .await;
+    // Off again, while it runs.
+    e.set_limits(id, 0, 0).unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+}
+
+/// Another disk: the files are copied, while the torrent goes on seeding. /dev/shm is one
+/// that every Linux has.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_to_another_disk() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Swarm::new(&[("a.bin", noise(300 * MB, 91)), ("dir/b.bin", noise(MB, 92))]).await;
+    let Ok(disk) = tempfile::tempdir_in("/dev/shm") else {
+        return eprintln!("no second disk here");
+    };
+    let dev = |p: &std::path::Path| std::fs::metadata(p).unwrap().dev();
+    assert_ne!(dev(disk.path()), dev(s.dir.path()));
+    let e = s.engine().await;
+    let p = e.preview(s.file()).await.unwrap();
+    let id = e.add(&p.hash, &s.downloads(), None, false).await.unwrap();
+    wait(&e, "finish", |t| t.state == State::Seeding).await;
+
+    // Cancelled on the way: nothing is left behind.
+    e.move_to(id, disk.path()).unwrap();
+    wait(&e, "copying", |t| {
+        t.moving.is_some_and(|m| m > 0.0) && t.state == State::Seeding
+    })
+    .await;
+    e.cancel_move(id).unwrap();
+    let (t, news) = wait(&e, "stop", |t| t.moving.is_none()).await;
+    assert!(news.is_empty() && t.folder == s.downloads().join("Album"));
+    assert_eq!(std::fs::read_dir(disk.path()).unwrap().count(), 0);
+
+    // Closed on the way: goes on by itself next time.
+    e.move_to(id, disk.path()).unwrap();
+    wait(&e, "copying", |t| t.moving.is_some_and(|m| m > 0.0)).await;
+    e.stop().await;
+    drop(e);
+    let e = s.engine().await;
+    let new = disk.path().join("Album");
+    wait(&e, "moved", |t| t.moving.is_none() && t.folder == new).await;
+    wait(&e, "seeding", |t| t.state == State::Seeding).await;
+    assert_eq!(read(new.join("a.bin")), noise(300 * MB, 91));
+    assert!(!s.downloads().join("Album").exists());
+    let left: Vec<_> = walkdir::WalkDir::new(disk.path())
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(left.len(), 5, "{left:?}");
+}
+
+/// A qBittorrent with one finished torrent, one half done, one whose files are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_over_from_qbittorrent() {
+    use roy_lib::import::Shape;
+    let whole = Swarm::new(&[("a.bin", noise(3 * MB, 93)), ("b.bin", noise(MB, 94))]).await;
+    let half = Swarm::new(&[("c.bin", noise(3 * MB, 95)), ("d.bin", noise(MB, 96))]).await;
+    let gone = Swarm::new(&[("e.bin", noise(MB, 97))]).await;
+    let old = whole.dir.path().join("BT_backup");
+    std::fs::create_dir(&old).unwrap();
+    let put = |s: &Swarm, save: &std::path::Path, have: u8, skip: Option<usize>| {
+        let (first, second) = (i32::from(skip != Some(0)), i32::from(skip != Some(1)));
+        let hash = s.magnet.split([':', '&']).nth(3).unwrap();
+        std::fs::copy(&s.torrent_file, old.join(format!("{hash}.torrent"))).unwrap();
+        let save = save.to_str().unwrap();
+        let resume = [
+            format!(
+                "d10:added_timei1700000000e13:file_priorityli{first}ei{second}ee6:pausedi0e6:pieces64:"
+            )
+            .into_bytes(),
+            vec![have; 64],
+            format!(
+                "9:save_path{}:{save}16:total_downloadedi5e14:total_uploadedi1234ee",
+                save.len()
+            )
+            .into_bytes(),
+        ];
+        std::fs::write(old.join(format!("{hash}.fastresume")), resume.concat()).unwrap();
+    };
+    // In a torrent the files come in any order.
+    let e = whole.engine().await;
+    let files = e.preview(half.file()).await.unwrap().files;
+    let d = files.iter().position(|f| f.path == "d.bin");
+    // Where the seeders keep their files serves as the finished download.
+    put(&whole, &whole.dir.path().join("seed"), 1, None);
+    let started = half.dir.path().join("dl");
+    std::fs::create_dir_all(started.join("Album")).unwrap();
+    std::fs::write(
+        started.join("Album/c.bin.!qB"),
+        &noise(3 * MB, 95)[..2 * MB],
+    )
+    .unwrap();
+    put(&half, &started, 0, d);
+    put(&gone, &gone.dir.path().join("nowhere"), 1, None);
+
+    let list = e.look_for_others(Some(old.clone())).await.unwrap();
+    let count = |s: Shape| list.iter().filter(|c| c.shape == s).count();
+    assert_eq!(
+        (count(Shape::Ready), count(Shape::Missing)),
+        (2, 1),
+        "{list:#?}"
+    );
+    for c in list.iter().filter(|c| c.shape == Shape::Ready) {
+        e.import(c.key).await.unwrap();
+        assert!(e.import(c.key).await.is_err(), "only once");
+    }
+    let total = 4 * MB as u64;
+    let (t, _) = wait(&e, "the whole one", |t| {
+        t.total == total && t.state == State::Seeding
+    })
+    .await;
+    assert_eq!((t.added_at, t.uploaded), (1_700_000_000, 1234));
+    assert_eq!(t.folder, whole.dir.path().join("seed/Album"));
+    // The other goes on, without the file that was not wanted.
+    let (t, _) = wait(&e, "the rest", |t| {
+        t.total != total && t.state == State::Seeding
+    })
+    .await;
+    assert_eq!(read(started.join("Album/c.bin")), noise(3 * MB, 95));
+    assert!(!started.join("Album/c.bin.!qB").exists());
+    assert!(
+        !e.details(t.id)
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == "d.bin" && f.included)
+    );
+
+    let again = e.look_for_others(Some(old)).await.unwrap();
+    assert_eq!(again.iter().filter(|c| c.shape == Shape::Known).count(), 2);
+    assert!(e.look_for_others(Some(started)).await.is_err());
+}
+
+/// What was in the feed before stays, what comes later is downloaded if it fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_downloads_what_is_new() {
+    use roy_lib::feeds::{Change, Feeds};
+    use std::sync::{Arc, Mutex};
+    let (a, b) = (
+        Swarm::new(&[("a.bin", noise(MB, 111)), ("film.mkv.exe", noise(9, 1))]).await,
+        Swarm::new(&[("b.bin", noise(MB, 112))]).await,
+    );
+    let e = a.engine().await;
+    let items = Arc::new(Mutex::new(String::new()));
+    let add = |title: &str, link: &str| {
+        let link = link.replace('&', "&amp;");
+        *items.lock().unwrap() +=
+            &format!("<item><title>{title}</title><link>{link}</link></item>");
+    };
+    add("Show S01E01", &b.magnet);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/rss", listener.local_addr().unwrap());
+    let all = items.clone();
+    let page = move || async move {
+        let items = all.lock().unwrap();
+        format!("<rss><channel><title>Shows</title>{items}</channel></rss>")
+    };
+    let app = Router::new().route("/rss", get(page));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let path = a.dir.path().join("feeds.json");
+    let feeds = Arc::new(Feeds::load(path.clone()));
+    assert!(feeds.add(&e, "file:///etc/passwd").await.is_err());
+    feeds.add(&e, &url).await.unwrap();
+    assert!(feeds.add(&e, &url).await.is_err(), "twice");
+    let folder = a.dir.path().join("shows");
+    let change = Change {
+        auto: true,
+        must: "show".into(),
+        must_not: "cam".into(),
+        once: true,
+        folder: folder.clone(),
+    };
+    feeds.change(&url, change).unwrap();
+    feeds.check(&e, || ()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(e.snapshot().torrents.is_empty(), "it was there before");
+
+    add("Show S01E02 CAM", &b.magnet);
+    add("Show S01E02 1080p", &a.magnet);
+    add("Show S01E02 720p", &b.magnet);
+    let feeds = Arc::new(Feeds::load(path)); // remembered
+    feeds.check(&e, || ()).await;
+    wait(&e, "the episode", |t| t.state == State::Seeding).await;
+    assert_eq!(read(folder.join("Album/a.bin")), noise(MB, 111));
+    assert!(!folder.join("Album/film.mkv.exe").exists(), "left out");
+    let files = e.details(0).unwrap().files;
+    let odd = files
+        .iter()
+        .find(|f| f.path == "film.mkv.exe.blocked")
+        .unwrap();
+    assert!(!odd.included);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    feeds.check(&e, || ()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        e.snapshot().torrents.len(),
+        1,
+        "one version of each episode"
+    );
+    let v = &feeds.view()[0];
+    assert_eq!((v.feed.title.as_str(), v.items.len()), ("Shows", 4));
+    assert!(v.items[2].seen && v.items[2].fits && !v.items[1].fits);
+}

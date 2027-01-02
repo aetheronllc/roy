@@ -2,7 +2,7 @@
 // without a network. Never part of a release build.
 
 import type { Api } from './api'
-import type { Link, Details, FileRow, PeerRow, Snapshot, Settings, State, Torrent } from './types'
+import type { Feed, Link, Details, FileRow, PeerRow, Snapshot, Settings, State, Torrent } from './types'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
@@ -43,7 +43,7 @@ function fake(name: string, total: number, done: number, state: State, base = 0,
       id: nextId++, hash: hex(), name, state, error: null, total, have: Math.round(total * done),
       uploaded: whole ? Math.round(total * (0.4 + rnd() * 3)) : Math.round(total * done * 0.12),
       down: 0, up: 0, peers: 0, folder: 'D:\\Загрузки', addedAt: 1798800000 - nextId * 47000,
-      finishedAt: whole ? 1798800000 : null, shared: false, map: null,
+      finishedAt: whole ? 1798800000 : null, shared: false, moving: null, map: null,
     },
   }
 }
@@ -114,16 +114,36 @@ const snap = (): Snapshot => {
 const find = (id: number) => fakes.find((f) => f.t.id === id)!
 
 let settings: Settings = {
-  folder: 'D:\\Загрузки', downLimit: 0, upLimit: 5 * MB, slow: false, slowDown: MB, slowUp: 128 * 1024, slowAuto: query.has('auto'), slowFrom: 540, slowTo: 1080,
+  folder: 'D:\\Загрузки', doneFolder: query.has('done') ? 'E:\\Кино' : '', downLimit: 0, upLimit: 5 * MB, slow: false, slowDown: MB, slowUp: 128 * 1024, slowAuto: query.has('auto'), slowFrom: 540, slowTo: 1080,
   seedRatio: 2, port: 0, upnp: true, maxActive: query.has('queue') ? 2 : 0, stayAwake: false,
   route: (query.get('route') ?? 'direct') as Settings['route'], vpn: query.has('route') ? 'wg0' : '', proxy: '', proxyUser: '', proxyPass: '', keepInTray: true, notify: true, checkUpdates: true,
   theme: (query.get('theme') ?? 'system') as Settings['theme'], lang: query.get('lang') ?? '',
 }
 let clock = 0
+let feeds: Feed[] = query.has('feeds') ? [
+  {
+    url: 'https://example.org/rss?key=1', title: 'Blender Studio, открытые фильмы', auto: true, must: '1080p', mustNot: 'trailer', once: true, folder: '',
+    checkedAt: Date.now() / 1000 - 400, error: null,
+    items: [
+      { title: 'Singularity S01E03 1080p', link: 'magnet:?xt=urn:btih:0', fits: true, seen: true },
+      { title: 'Singularity S01E03 720p', link: 'magnet:?xt=urn:btih:1', fits: false, seen: false },
+      { title: 'Singularity S01E04 1080p trailer', link: 'magnet:?xt=urn:btih:2', fits: false, seen: false },
+      { title: 'Singularity S01E02 1080p', link: 'magnet:?xt=urn:btih:3', fits: true, seen: true },
+    ],
+  },
+  { url: 'https://example.net/feed', title: 'Linux ISO', auto: false, must: '', mustNot: '', once: true, folder: '', checkedAt: null, error: 'error sending request', items: [] },
+] : []
+const qr = Array.from({ length: 33 * 33 }, (_, i) => {
+  const [x, y] = [i % 33, Math.floor(i / 33)]
+  const eye = (a: number, b: number) => { const d = Math.max(Math.abs(x - a), Math.abs(y - b)); return d > 4 ? null : d !== 2 && d !== 4 }
+  return eye(3, 3) ?? eye(29, 3) ?? eye(3, 29) ?? Math.sin(x * 12.9 + y * 78.2) * 43758.5 % 1 > 0.1
+})
+let phone = query.has('phone')
+const remote = () => ({ on: phone, links: phone ? ['http://192.168.1.20:51820/#k=0'] : [], code: phone ? qr : [], error: null })
 let shared = 0
 
 export const demo: Api = {
-  boot: async () => ({ settings, defaults: settings, version: '0.3.0', os: 'windows' }),
+  boot: async () => ({ settings, defaults: settings, version: '0.4.0', os: 'windows' }),
   snapshot: async () => snap(),
   details: async (id): Promise<Details> => {
     const f = find(id)
@@ -131,6 +151,8 @@ export const demo: Api = {
       id, files: f.files.map((x) => ({ ...x })), peers: f.t.peers ? peers.map((p) => ({ ...p })) : [],
       map: b64(f.cells), pieceCount: Math.ceil(f.t.total / (4 * MB)), pieceSize: 4 * MB,
       magnet: `magnet:?xt=urn:btih:${f.t.hash}`,
+      trackers: ['https://torrent.ubuntu.com/announce', 'udp://tracker.opentrackr.org:1337/announce'],
+      downLimit: 0, upLimit: 2 * MB,
     }
   },
   takeOpened: async () => (query.has('add') ? [query.get('add')!] : []),
@@ -166,7 +188,7 @@ export const demo: Api = {
   },
   shareProgress: async () => [shared * 3.4 * GB, 3.4 * GB],
   cancelShare: async () => {},
-  newVersion: async () => '0.4.0',
+  newVersion: async () => '0.5.0',
   openReleasePage: async () => {},
   setPaused: async (id, paused) => {
     const t = find(id).t
@@ -175,6 +197,27 @@ export const demo: Api = {
   },
   startNow: async (id) => void (find(id).t.state = 'downloading'),
   setAllPaused: async () => {},
+  setLimits: async () => {},
+  setTrackers: async () => {},
+  recheck: async (id) => void (find(id).t.state = 'checking'),
+  moveTo: async (id) => void (find(id).t.moving = 0.37),
+  cancelMove: async (id) => void (find(id).t.moving = null),
+  lookForOthers: async () => query.has('others') ? [
+    { key: 0, client: 'qBittorrent', name: 'Большой Бак 4K', size: 2.4 * GB, folder: 'D:\\Кино\\Большой Бак 4K', shape: 'ready', paused: false },
+    { key: 1, client: 'qBittorrent', name: 'debian-13.3.0-amd64-DVD-1.iso', size: 3.9 * GB, folder: 'D:\\Загрузки', shape: 'known', paused: false },
+    { key: 2, client: 'qBittorrent', name: 'Старый архив', size: 48 * GB, folder: 'F:\\Архив', shape: 'missing', paused: true },
+    { key: 3, client: 'µTorrent', name: 'Лекции по физике', size: 11.2 * GB, folder: 'D:\\Учёба\\Лекции по физике', shape: 'ready', paused: true },
+    { key: 4, client: 'µTorrent', name: 'Tears of Steel', size: 6 * GB, folder: 'D:\\Кино', shape: 'fresh', paused: false },
+  ] : [],
+  import: async () => (await new Promise((r) => setTimeout(r, 300)), 0),
+  feeds: async () => feeds.map((f) => ({ ...f })),
+  addFeed: async (url) => { await new Promise((r) => setTimeout(r, 400)); feeds.push({ url, title: new URL(url).host, auto: false, must: '', mustNot: '', once: true, folder: '', checkedAt: Date.now() / 1000, error: null, items: [] }) },
+  changeFeed: async (url, c) => void (feeds = feeds.map((f) => (f.url === url ? { ...f, ...c } : f))),
+  removeFeed: async (url) => void (feeds = feeds.filter((f) => f.url !== url)),
+  checkFeeds: async () => {},
+  remote: async () => remote(),
+  setRemote: async (on) => ((phone = on), remote()),
+  renewRemote: async () => remote(),
   links: async () => {
     const all: Link[] = [
       { name: 'AmneziaVPN', v4: '10.8.1.4', vpn: true },
@@ -216,6 +259,8 @@ export const demo: Api = {
     return () => clearInterval(timer)
   },
   onOpened: async () => () => {},
+  onFeeds: async () => () => {},
+  onTrouble: async () => () => {},
   onUpdate: async (f) => {
     if (query.has('news')) setTimeout(f, 300)
     return () => {}

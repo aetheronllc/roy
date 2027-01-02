@@ -18,7 +18,7 @@
     item.state === 'seeding' ? t.stopSeeding : item.state === 'done' ? t.seed : on ? t.pause : t.resume,
   )
   const status = $derived(
-    {
+    item.moving !== null ? t.sMoving(percent(item.moving, 1)) : {
       checking: t.sChecking,
       downloading: eta ? t.left(eta) : item.peers ? t.sDownloading : t.sSearching,
       queued: t.sQueued,

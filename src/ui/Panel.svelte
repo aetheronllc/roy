@@ -5,12 +5,13 @@
   import type { Details, FileRow, Torrent } from '../lib/types'
   import FileTree from './FileTree.svelte'
   import Icon from './Icon.svelte'
+  import More from './More.svelte'
   import PieceMap from './PieceMap.svelte'
 
   let { item }: { item: Torrent } = $props()
   const t = $derived(store.t)
   let info = $state.raw<Details | null>(null)
-  let tab = $state<'files' | 'peers'>('files')
+  let tab = $state<'files' | 'peers' | 'more'>('files')
   let speeds = $state.raw<Map<string, [number, number]>>(new Map())
   /** Checkbox state while the engine is still applying it. */
   let pending = $state.raw<Set<number> | null>(null)
@@ -103,6 +104,7 @@
   <div class="tabs" role="tablist">
     <button role="tab" aria-selected={tab === 'files'} onclick={() => (tab = 'files')}>{t.tabFiles} <span class="num">{info?.files.length ?? ''}</span></button>
     <button role="tab" aria-selected={tab === 'peers'} onclick={() => (tab = 'peers')}>{t.tabPeers} <span class="num">{item.peers || ''}</span></button>
+    <button role="tab" aria-selected={tab === 'more'} onclick={() => (tab = 'more')}>{t.tabMore}</button>
   </div>
 
   {#if info && tab === 'files'}
@@ -113,6 +115,8 @@
       onopen={(f) => store.run(api.openFile(id, f.id))}
       onlink={link}
     />
+  {:else if info && tab === 'more'}
+    {#key id}<More {item} {info} />{/key}
   {:else if info}
     {#if info.peers.length}
       <ul class="num">

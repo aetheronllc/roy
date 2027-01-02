@@ -1,14 +1,14 @@
 {
   "name": "roy",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
-    "e2e": "node --test --test-concurrency=1 e2e/roy.test.mjs"
+    "e2e": "node --test --test-concurrency=1 e2e/phone.test.mjs e2e/roy.test.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.4.0",

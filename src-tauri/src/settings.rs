@@ -23,6 +23,8 @@ pub enum RouteKind {
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub folder: PathBuf,
+    /// Finished downloads go from `folder` to here. Empty: they stay.
+    pub done_folder: PathBuf,
     pub down_limit: u32,
     pub up_limit: u32,
     /// Slow mode swaps the limits above for the pair below.
@@ -63,6 +65,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             folder: PathBuf::new(),
+            done_folder: PathBuf::new(),
             down_limit: 0,
             up_limit: 0,
             slow: false,
@@ -126,6 +129,19 @@ pub struct Meta {
     pub uploaded_now: u64,
     /// Paused by Roy, not by the user, until one of the running downloads is done.
     pub queued: bool,
+    /// Speed limits of this torrent alone, on top of the common ones. 0 means none.
+    pub down_limit: u32,
+    pub up_limit: u32,
+    pub moving: Option<Moving>,
+}
+
+/// A torrent on its way to another folder. Remembered, so that it goes on after a restart.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Moving {
+    pub to: PathBuf,
+    /// An unfinished torrent has to stand still meanwhile. Start it afterwards.
+    pub resume: bool,
 }
 
 impl Meta {

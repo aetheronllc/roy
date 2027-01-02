@@ -1,10 +1,18 @@
-**Only through a VPN or a proxy.** Choose it in Settings, *Network*. Every connection is tied to the VPN, and when it drops, downloads stop and go on once it is back. The proxy is SOCKS5; whatever it cannot carry is switched off.
+**Take over from qBittorrent and µTorrent.** The list, the folders and the files you already have. Nothing is downloaded again.
 
-**Warnings about programs.** A program that pretends to be a film, like `film.mkv.exe`, is pointed out and not selected. Everything downloaded is marked as coming from the internet, so Windows and macOS check it before it first runs.
+**Subscriptions.** Paste the address of an RSS feed, say which words the title should have, and new episodes download themselves.
 
-**Downloads take turns**: choose how many run at the same time.
+**Control from a phone** in your home network: scan the code in Settings, *Network*.
 
-**Settings are in four tabs**, with new ones: start at login, keep the computer awake while downloading, back to the defaults. A new port works at once, without a restart.
+**Move torrents** to another folder while they seed. Finished downloads can have a folder of their own.
+
+**Options for each torrent**: speed limits, trackers, and a fresh check of the files.
+
+**Only through a VPN or a proxy.** Every connection is tied to the VPN, and when it drops, downloads stop and go on once it is back.
+
+**Warnings about programs.** A program that pretends to be a film, like `film.mkv.exe`, is pointed out, not selected, and kept under a name that does not open. Everything downloaded is marked as coming from the internet, so Windows and macOS check it before it first runs.
+
+**Downloads take turns**, Roy can start at login and keep the computer awake, and your own files can be shared with a link.
 
 ### Which file
 

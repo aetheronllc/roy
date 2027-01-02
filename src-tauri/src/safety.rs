@@ -1,7 +1,10 @@
 //! Torrents come from strangers. What in them is safe to open, what deserves a warning, and
 //! how to tell the system that a file is not the user's own.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 
@@ -76,6 +79,30 @@ fn name_risk(name: &str) -> Option<Risk> {
     })
 }
 
+/// Ends the name of a disguised program on the disk, where nothing opens it by accident.
+///
+/// Leaving such a file out is not enough: data comes in pieces that do not stop where a file
+/// ends, so a small one arrives together with its neighbour.
+const BLOCKED: &str = ".blocked";
+
+pub fn stored_name(path: PathBuf) -> PathBuf {
+    if risk(&path) != Some(Risk::Disguised) {
+        return path;
+    }
+    let mut p = path.into_os_string();
+    p.push(BLOCKED);
+    p.into()
+}
+
+/// What `stored_name` was made from.
+pub fn name_in_torrent(path: &Path) -> PathBuf {
+    let plain = path.to_str().and_then(|p| p.strip_suffix(BLOCKED));
+    match plain.map(Path::new) {
+        Some(p) if risk(p) == Some(Risk::Disguised) => p.to_path_buf(),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Tells the system that the file came from the internet, as browsers do. Then SmartScreen on
 /// Windows and Gatekeeper on macOS look at a program before it first runs, and Office opens
 /// documents in protected view.
@@ -107,6 +134,19 @@ pub fn mark_downloaded(_: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disguised_programs_do_not_open() {
+        let s = |n: &str| stored_name(n.into());
+        assert_eq!(s("Film/a.mkv.exe"), Path::new("Film/a.mkv.exe.blocked"));
+        assert_eq!(risk(&s("Film/a.mkv.exe")), None);
+        assert!(!safe_to_open(&s("Film/a.mkv.exe")));
+        for same in ["Film/a.mkv", "setup.exe", "notes.blocked"] {
+            assert_eq!(s(same), Path::new(same));
+            assert_eq!(name_in_torrent(Path::new(same)), Path::new(same));
+        }
+        assert_eq!(name_in_torrent(&s("a.mkv.exe")), Path::new("a.mkv.exe"));
+    }
 
     #[test]
     fn warns_about_programs_and_disguises() {

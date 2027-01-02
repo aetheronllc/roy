@@ -3,6 +3,7 @@
   import { untrack } from 'svelte'
   import { api } from '../lib/api'
   import { store } from '../lib/store.svelte'
+  import PhoneSettings from './PhoneSettings.svelte'
   import type { Link, Settings } from '../lib/types'
 
   const t = $derived(store.t)
@@ -131,6 +132,8 @@
     <input type="checkbox" checked={s.upnp} onchange={(e) => store.save({ upnp: e.currentTarget.checked })} />
   </label>
 {/if}
+
+<PhoneSettings />
 
 <style>
   fieldset {

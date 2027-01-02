@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#e6ecf0" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#121b21" media="(prefers-color-scheme: dark)" />
+  <title>Roy</title>
+  <link rel="icon" href="icon.svg" />
+  <link rel="stylesheet" href="app.css" />
+  <header>
+    <p class="speed"><b id="down">0</b> <span id="unit"></span></p>
+    <p class="up" id="up"></p>
+    <button id="slow" aria-pressed="false"></button>
+  </header>
+  <form id="add">
+    <input id="link" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" />
+    <button id="go"></button>
+  </form>
+  <p id="note" role="status" hidden></p>
+  <ul id="list"></ul>
+  <script src="app.js"></script>
+</html>

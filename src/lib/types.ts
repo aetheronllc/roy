@@ -19,6 +19,8 @@ export interface Torrent {
   finishedAt: number | null
   /** The user's own files: Roy only reads them. */
   shared: boolean
+  /** On the way to another folder: how much is done, 0 to 1. */
+  moving: number | null
   /** Base64, one byte per cell: 0..254 share of pieces we have, 255 not wanted. */
   map: string | null
 }
@@ -59,6 +61,10 @@ export interface Details {
   pieceCount: number
   pieceSize: number
   magnet: string
+  trackers: string[]
+  /** Of this torrent alone. 0: none. */
+  downLimit: number
+  upLimit: number
 }
 
 export interface Preview {
@@ -71,6 +77,8 @@ export interface Preview {
 
 export interface Settings {
   folder: string
+  /** Finished downloads go here. Empty: they stay. */
+  doneFolder: string
   downLimit: number
   upLimit: number
   slow: boolean
@@ -103,6 +111,40 @@ export interface Boot {
   defaults: Settings
   version: string
   os: string
+}
+
+/** A torrent of another client. */
+export interface Candidate {
+  key: number
+  client: string
+  name: string
+  size: number
+  folder: string
+  shape: 'ready' | 'fresh' | 'missing' | 'known' | 'broken'
+  paused: boolean
+}
+
+export interface FeedRules {
+  auto: boolean
+  must: string
+  mustNot: string
+  once: boolean
+  folder: string
+}
+export interface Feed extends FeedRules {
+  url: string
+  title: string
+  items: { title: string; link: string; fits: boolean; seen: boolean }[]
+  checkedAt: number | null
+  error: string | null
+}
+
+export interface Remote {
+  on: boolean
+  links: string[]
+  /** The first link as a QR code, row by row. */
+  code: boolean[]
+  error: string | null
 }
 
 /** A network interface that is up. */

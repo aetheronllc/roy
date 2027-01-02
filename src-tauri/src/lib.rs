@@ -3,9 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod bencode;
 pub mod engine;
+pub mod feeds;
+pub mod import;
+pub mod moving;
 pub mod net;
 pub mod pieces;
+pub mod remote;
 pub mod safety;
 pub mod settings;
 pub mod share;

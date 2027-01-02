@@ -33,6 +33,11 @@ there is a new version, and you can turn that off.
 - Share your own files: drop a folder, get a link. Roy only reads them, never changes or deletes
 - Slow mode: one click to leave the connection to others, or by the clock, with limits you choose
 - Goes online only through your VPN or a SOCKS5 proxy, if you say so, and stops when it is gone
+- Takes over from qBittorrent and µTorrent: the list, the folders, and the files you already have
+- Subscriptions: new episodes from an RSS feed download themselves, one version of each
+- Control from a phone in your home network, with a QR code
+- Moves torrents to another folder, and finished ones to a folder of their own
+- Limits and trackers for each torrent, and a fresh check of its files
 - Downloads take turns when there are many. Can start with the computer and keep it awake
 - Shows free space before a download, and says when it will not fit
 - DHT, UDP and HTTP trackers, µTP, UPnP, local peers
@@ -67,6 +72,17 @@ Settings, *Network*. The rule is "this way or not at all":
   UDP trackers will not find anyone this way.
 
 The proxy password is kept in `settings.json`, which on macOS and Linux only you can read.
+
+## From a phone
+
+Settings, *Network*, *Control from a phone*. Point the camera at the code, and the list opens in the
+browser of the phone. It can start, stop and add torrents, and nothing else: no files, no folders,
+no settings.
+
+It is off until you turn it on, and answers only in your home network. The code holds a key that
+signs every request, so others in the network can neither give orders nor repeat yours. They could
+read the names of your torrents, because browsers allow no encryption with a computer that has no
+domain name. So leave it off in networks you share with strangers.
 
 ## Keys
 
@@ -104,6 +120,9 @@ around the VPN or the proxy, and `npm run e2e` drives the built app
 | --- | --- |
 | `src-tauri/src/engine.rs` | Everything about torrents, without a word about windows |
 | `src-tauri/src/net.rs` | The way online: directly, through a VPN, through a proxy |
+| `src-tauri/src/moving.rs` | Another folder, other trackers, checking files again |
+| `src-tauri/src/import.rs`, `feeds.rs` | Other clients' lists, subscriptions |
+| `src-tauri/src/remote.rs`, `phone/` | The page for phones |
 | `src-tauri/src/safety.rs` | What in a torrent is safe to open and what deserves a warning |
 | `src-tauri/src/stream.rs` | Local server that feeds a file to a player while it downloads |
 | `src-tauri/src/app.rs` | Window, tray, notifications, commands for the interface |
@@ -113,13 +132,20 @@ around the VPN or the proxy, and `npm run e2e` drives the built app
 
 Torrents and links come from strangers, so Roy treats them that way: names cannot lead out of the
 download folder, sizes are checked before memory is reserved, programs from a torrent are never
-started on a click, a program that pretends to be a film is pointed out and not selected, and
+started on a click, a program that pretends to be a film is pointed out, not selected, and
+if a piece brings it along, kept under a name that does not open, and
 everything downloaded is marked as coming from the internet, so that Windows and macOS check it
 before it first runs. The window cannot load or contact anything outside the app. The server
 that feeds your player listens on 127.0.0.1 only, behind a random address.
 
+A feed cannot send Roy to machines in your own network.
+
 Found a hole? Open an issue that says so, without the details, and we will agree on a private way
 to pass them on.
+
+## Code signing and privacy
+
+Who builds and signs the releases, and what Roy sends where: [docs/code-signing.md](docs/code-signing.md).
 
 ## Thanks
 

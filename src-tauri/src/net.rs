@@ -7,13 +7,17 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::{Context, bail};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
-use crate::settings::{RouteKind, Settings};
+use crate::{
+    feeds::is_local,
+    settings::{RouteKind, Settings},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -108,7 +112,23 @@ impl Route {
         let b = reqwest::Client::builder()
             .user_agent(concat!("Roy/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90));
+            .timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::custom(|step| {
+                // A stranger's page must not lead to the router or to this very computer.
+                let local = |u: &url::Url| match u.host() {
+                    Some(url::Host::Ipv4(a)) => is_local(a.into()),
+                    Some(url::Host::Ipv6(a)) => is_local(a.into()),
+                    Some(url::Host::Domain(d)) => !d.contains('.'),
+                    None => true,
+                };
+                if step.previous().len() > 10 {
+                    step.error("too many redirects")
+                } else if local(step.url()) && !step.previous().iter().all(local) {
+                    step.error("the page leads to the local network")
+                } else {
+                    step.follow()
+                }
+            }));
         let b = match self {
             Self::Direct => b,
             #[cfg(not(windows))]
@@ -137,20 +157,17 @@ pub fn proxy_url(s: &Settings) -> anyhow::Result<String> {
     if host.is_empty() || port == 0 || host.contains(odd) {
         bail!("this is not a proxy address");
     }
-    let mut url = url::Url::parse(&format!("socks5h://{host}:{port}"))
-        .map_err(|_| anyhow::anyhow!("this is not a proxy address"))?;
     let (user, pass) = (s.proxy_user.as_str(), s.proxy_pass.as_str());
     if user.is_empty() != pass.is_empty() {
         bail!("the proxy needs both a login and a password, or neither");
     }
-    if !user.is_empty() {
-        let _ = url.set_username(user);
-        let _ = url.set_password(Some(pass));
-        // The engine sends them as written in the address, without undoing the escapes.
-        if url.username() != user || url.password() != Some(pass) {
-            bail!("the proxy login or password has characters that cannot be sent");
-        }
-    }
+    let escape = |s| utf8_percent_encode(s, NON_ALPHANUMERIC);
+    let login = match user {
+        "" => String::new(),
+        _ => format!("{}:{}@", escape(user), escape(pass)),
+    };
+    let url = url::Url::parse(&format!("socks5h://{login}{host}:{port}"))
+        .map_err(|_| anyhow::anyhow!("this is not a proxy address"))?;
     Ok(url.to_string())
 }
 
@@ -217,7 +234,7 @@ mod tests {
         assert_eq!(url(" [::1]:9050 ", "", "").unwrap(), "socks5h://[::1]:9050");
         assert_eq!(
             url("proxy.example:1080", "me", "s3cret-!").unwrap(),
-            "socks5h://me:s3cret-!@proxy.example:1080"
+            "socks5h://me:s3cret%2D%21@proxy.example:1080"
         );
         for bad in [
             "",
@@ -233,7 +250,10 @@ mod tests {
             assert!(url(bad, "", "").is_err(), "{bad}");
         }
         assert!(url("h:1", "me", "").is_err());
-        assert!(url("h:1", "me", "p@ss").is_err(), "would be sent as p%40ss");
+        assert_eq!(
+            url("h:1", "me", "p@s:/").unwrap(),
+            "socks5h://me:p%40s%3A%2F@h:1"
+        );
     }
 
     #[test]

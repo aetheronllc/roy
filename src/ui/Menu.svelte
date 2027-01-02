@@ -57,6 +57,15 @@
     <button role="menuitem" onclick={act(() => store.copyMagnet(one.id))}>{t.copyMagnet}</button>
   {/if}
   <hr />
+  {#if one?.moving != null}
+    <button role="menuitem" onclick={act(() => store.run(api.cancelMove(one.id)))}>{t.cancelMove}</button>
+  {:else if !items.some((i) => i.shared)}
+    <button role="menuitem" onclick={act(() => store.move(items.map((i) => i.id)))}>{t.move}</button>
+  {/if}
+  {#if items.every((i) => i.state !== 'checking')}
+    <button role="menuitem" onclick={act(() => items.forEach((i) => store.run(api.recheck(i.id))))}>{t.recheck}</button>
+  {/if}
+  <hr />
   <button role="menuitem" class="bad" onclick={act(() => (store.removing = items.map((i) => i.id)))}>{t.remove}</button>
 </div>
 

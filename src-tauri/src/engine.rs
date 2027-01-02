@@ -18,8 +18,9 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ConnectionOptions, DhtSessionConfig,
     ListOnlyResponse, ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions,
-    Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState, api::TorrentIdOrHash,
-    dht::DhtPersistenceConfig, limits::LimitsConfig, storage::StorageFactoryExt,
+    STORED_NAME, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig,
+    storage::StorageFactoryExt,
 };
 use librqbit_tracker_comms::{TrackerPolicy, set_tracker_policy};
 use parking_lot::{Mutex, RwLock};
@@ -77,6 +78,8 @@ pub struct Torrent {
     pub finished_at: Option<u64>,
     /// Made from the user's own files, which Roy only reads.
     pub shared: bool,
+    /// Files on their way to another folder: how much is done, 0 to 1.
+    pub moving: Option<f64>,
     /// Base64 of `pieces::cells`. None once everything is here.
     pub map: Option<String>,
 }
@@ -124,6 +127,9 @@ pub struct Details {
     pub piece_count: u32,
     pub piece_size: u32,
     pub magnet: String,
+    pub trackers: Vec<String>,
+    pub down_limit: u32,
+    pub up_limit: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -150,21 +156,29 @@ mod bytes_type {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Finished { id: usize, name: String },
+    Finished {
+        id: usize,
+        name: String,
+    },
+    /// Something in the background did not work.
+    Trouble {
+        name: String,
+        error: String,
+    },
 }
 
 pub struct Engine {
-    session: Arc<Session>,
-    api: Api,
+    pub(crate) session: Arc<Session>,
+    pub(crate) api: Api,
     streams: StreamServer,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     /// The session's own default folder; only used to work out subfolder names.
     session_folder: PathBuf,
     settings: RwLock<Settings>,
-    meta: Mutex<MetaMap>,
+    pub(crate) meta: Mutex<MetaMap>,
     /// Torrents the user is looking at in the "add" sheet, by info hash.
     pending: Mutex<HashMap<String, Pending>>,
-    shared: Shared,
+    pub(crate) shared: Shared,
     /// What the clock said last time; None while the schedule is off.
     scheduled: Mutex<Option<bool>>,
     /// Seen downloading in this run, so finishing them is news.
@@ -173,6 +187,16 @@ pub struct Engine {
     moved: Mutex<HashMap<usize, Instant>>,
     /// The download limit was lowered, and some of the running ones have to wait again.
     recount: AtomicBool,
+    /// Torrents taken out for a moment, as they were. See moving.rs.
+    pub(crate) out: Mutex<HashMap<usize, Torrent>>,
+    pub(crate) seat_lock: tokio::sync::Mutex<()>,
+    /// Torrents whose files are being carried to another folder.
+    pub(crate) copying: Mutex<HashMap<usize, Arc<Progress>>>,
+    pub(crate) leaving: AtomicBool,
+    /// Torrents of other clients, found last time. See import.rs.
+    pub(crate) others: Mutex<Vec<Option<crate::import::Ready>>>,
+    /// News from background work, for the next `tick`.
+    pub(crate) trouble: Mutex<Vec<Event>>,
     network: Network,
     /// Keeps the port that stands in for a proxy while the network is blocked.
     _dead_end: Option<DeadEnd>,
@@ -235,6 +259,7 @@ pub struct EngineOptions {
 
 impl Engine {
     pub async fn start(opts: EngineOptions) -> anyhow::Result<Arc<Self>> {
+        let _ = STORED_NAME.set(safety::stored_name);
         let data_dir = opts.data_dir;
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("cannot create {}", data_dir.display()))?;
@@ -359,7 +384,7 @@ impl Engine {
         let session = started?;
 
         let streams = StreamServer::start(session.clone()).await?;
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             api: Api::new(session.clone(), None),
             session,
             streams,
@@ -373,9 +398,20 @@ impl Engine {
             in_progress: Default::default(),
             moved: Default::default(),
             recount: AtomicBool::new(true),
+            out: Default::default(),
+            seat_lock: Default::default(),
+            copying: Default::default(),
+            leaving: Default::default(),
+            others: Default::default(),
+            trouble: Default::default(),
             network,
             _dead_end: dead_end,
-        }))
+        });
+        for t in engine.snapshot().torrents {
+            engine.apply_limits(t.id);
+        }
+        engine.finish_interrupted().await;
+        Ok(engine)
     }
 
     /// Whether the settings or the VPN changed so that the engine has to start anew.
@@ -471,15 +507,11 @@ impl Engine {
                 risk: risk(&f.filename.to_pathbuf()),
             })
             .collect::<Vec<_>>();
-        let subfolder = list
-            .output_folder
-            .strip_prefix(&self.session_folder)
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
+        let subfolder = self.own_folder(&list);
         let paths = list
             .info
             .iter_file_details()
-            .map(|f| f.filename.to_pathbuf())
+            .map(|f| safety::stored_name(f.filename.to_pathbuf()))
             .collect();
         let name = match list.info.name() {
             Some(n) if !n.is_empty() => printable(&n),
@@ -505,6 +537,76 @@ impl Engine {
             files,
             existing,
         })
+    }
+
+    /// The folder a torrent makes for itself. Empty for a single file, which needs none.
+    fn own_folder(&self, list: &ListOnlyResponse) -> PathBuf {
+        let inside = list.output_folder.strip_prefix(&self.session_folder);
+        inside.map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// Info hash, name, files, the torrent's own folder, and how many pieces there are.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn read_plan(
+        &self,
+        torrent: &[u8],
+    ) -> anyhow::Result<(String, String, Vec<(PathBuf, u64)>, Option<PathBuf>, usize)> {
+        let list = read_torrent(&self.session, torrent.to_vec()).await?;
+        let hash = list.info_hash.as_string();
+        let files: Vec<_> = list
+            .info
+            .iter_file_details()
+            .map(|f| (f.filename.to_pathbuf(), f.len))
+            .collect();
+        let name = list.info.name().map(|n| n.to_string());
+        let own = Some(self.own_folder(&list)).filter(|p| !p.as_os_str().is_empty());
+        let pieces = list.info.lengths().total_pieces() as usize;
+        Ok((hash.clone(), name.unwrap_or(hash), files, own, pieces))
+    }
+
+    /// Adds a torrent whose files may be there already.
+    pub(crate) async fn add_known(
+        &self,
+        torrent: Vec<u8>,
+        folder: &Path,
+        only_files: Option<Vec<usize>>,
+        paused: bool,
+        meta: impl FnOnce(&mut settings::Meta),
+    ) -> anyhow::Result<usize> {
+        let queued = !paused && !self.has_room();
+        let opts = AddTorrentOptions {
+            paused: paused || queued,
+            only_files,
+            overwrite: true,
+            output_folder: Some(
+                folder
+                    .to_str()
+                    .context("unsupported folder name")?
+                    .to_owned(),
+            ),
+            ..Default::default()
+        };
+        let add = AddTorrent::from_bytes(torrent);
+        match self.session.add_torrent(add, Some(opts)).await? {
+            AddTorrentResponse::Added(id, h) => {
+                let hash = h.info_hash().as_string();
+                {
+                    let mut g = self.meta.lock();
+                    let m = g.entry(hash).or_default();
+                    m.queued = queued;
+                    meta(m);
+                }
+                self.save_meta();
+                Ok(id)
+            }
+            AddTorrentResponse::AlreadyManaged(id, _) => Ok(id),
+            AddTorrentResponse::ListOnly(_) => bail!("unexpected answer from the engine"),
+        }
+    }
+
+    pub(crate) async fn subfolder(&self, torrent: bytes_type::Bytes) -> anyhow::Result<PathBuf> {
+        let list = read_torrent(&self.session, torrent.to_vec()).await?;
+        Ok(self.own_folder(&list))
     }
 
     /// Gets the list of files behind a magnet link.
@@ -668,7 +770,7 @@ impl Engine {
         self.save_meta();
     }
 
-    fn find(&self, hash: &str) -> Option<usize> {
+    pub(crate) fn find(&self, hash: &str) -> Option<usize> {
         self.session.with_torrents(|it| {
             for (id, t) in it {
                 if t.info_hash().as_string() == hash {
@@ -681,7 +783,7 @@ impl Engine {
 
     // ---- actions ----
 
-    fn handle(&self, id: usize) -> anyhow::Result<Arc<ManagedTorrent>> {
+    pub(crate) fn handle(&self, id: usize) -> anyhow::Result<Arc<ManagedTorrent>> {
         self.session
             .get(TorrentIdOrHash::Id(id))
             .context("this torrent is no longer in the list")
@@ -690,6 +792,7 @@ impl Engine {
     pub async fn pause(&self, id: usize) -> anyhow::Result<()> {
         let h = self.handle(id)?;
         self.set_queued(&h, false);
+        self.resume_after_move(&h, false);
         if matches!(h.stats().state, TorrentStatsState::Paused) {
             return Ok(());
         }
@@ -699,6 +802,9 @@ impl Engine {
     /// Starts a torrent, or puts it in the queue when enough of them download already.
     pub async fn resume(&self, id: usize) -> anyhow::Result<()> {
         let h = self.handle(id)?;
+        if !h.stats().finished && self.resume_after_move(&h, true) {
+            return Ok(());
+        }
         if !h.stats().finished && h.is_paused() && !self.has_room() {
             self.set_queued(&h, true);
             return Ok(());
@@ -712,13 +818,42 @@ impl Engine {
         self.set_queued(&h, false);
         self.moved.lock().insert(id, Instant::now());
         let failed = matches!(h.stats().state, TorrentStatsState::Error);
-        if !h.is_paused() && !failed {
+        if !h.is_paused() && !failed && !matches!(h.stats().state, TorrentStatsState::Paused) {
             return Ok(());
         }
-        if runs_though_paused(&h) {
+        if matches!(h.stats().state, TorrentStatsState::Live) {
             self.session.pause(&h).await?;
         }
         self.session.unpause(&h).await
+    }
+
+    /// A pause or a start at the very end of checking the files gets lost in the engine: it
+    /// notes the wish and does the opposite.
+    async fn keep_word(&self, t: &Torrent) {
+        let Ok(h) = self.handle(t.id) else { return };
+        let r = match h.stats().state {
+            TorrentStatsState::Live if h.is_paused() => self.session.pause(&h).await,
+            TorrentStatsState::Paused if !h.is_paused() => self.session.unpause(&h).await,
+            _ => return,
+        };
+        if let Err(e) = r {
+            tracing::warn!("cannot pause or start {}: {e:#}", t.name);
+        }
+    }
+
+    /// Files must not change while they are copied. True if the torrent is being moved and will
+    /// start, or not, when that is done.
+    fn resume_after_move(&self, h: &ManagedTorrent, resume: bool) -> bool {
+        let hash = h.info_hash().as_string();
+        let busy = self.copying.lock().contains_key(&h.id());
+        let mut g = self.meta.lock();
+        match g.get_mut(&hash).and_then(|m| m.moving.as_mut()) {
+            Some(m) if busy => {
+                m.resume = resume;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn set_queued(&self, h: &ManagedTorrent, queued: bool) {
@@ -817,6 +952,7 @@ impl Engine {
             real.map(|f| root.join(&f.relative_filename)).collect()
         })?;
         drop(h);
+        self.stop_moves(Some(id)).await;
         self.session
             .delete(TorrentIdOrHash::Id(id), delete_files)
             .await?;
@@ -899,6 +1035,10 @@ impl Engine {
             .session
             .with_torrents(|it| it.map(|(_, h)| h.clone()).collect());
         let mut torrents: Vec<_> = handles.iter().map(|h| self.describe(h)).collect();
+        for (id, t) in self.out.lock().iter() {
+            torrents.retain(|t| t.id != *id);
+            torrents.push(t.clone());
+        }
         torrents.sort_by_key(|t| std::cmp::Reverse((t.added_at, t.id)));
         Snapshot {
             down: torrents.iter().map(|t| t.down).sum(),
@@ -910,7 +1050,7 @@ impl Engine {
         }
     }
 
-    fn describe(&self, h: &Arc<ManagedTorrent>) -> Torrent {
+    pub(crate) fn describe(&self, h: &Arc<ManagedTorrent>) -> Torrent {
         let s = h.stats();
         let hash = h.info_hash().as_string();
         let state = match s.state {
@@ -921,7 +1061,7 @@ impl Engine {
             TorrentStatsState::Paused if s.finished => State::Done,
             TorrentStatsState::Paused => State::Paused,
         };
-        let (uploaded, added_at, finished_at, shared, queued) = {
+        let (uploaded, added_at, finished_at, shared, queued, moving) = {
             let mut g = self.meta.lock();
             let m = g.entry(hash.clone()).or_default();
             if s.finished && m.finished_at.is_none() {
@@ -934,6 +1074,7 @@ impl Engine {
                 m.finished_at,
                 m.shared.is_some(),
                 m.queued,
+                m.moving.is_some(),
             )
         };
         let state = match state {
@@ -971,6 +1112,13 @@ impl Engine {
             added_at,
             finished_at,
             shared,
+            moving: moving.then(|| match self.copying.lock().get(&h.id()) {
+                Some(p) => {
+                    let total = p.total.load(Ordering::Relaxed).max(1);
+                    p.done.load(Ordering::Relaxed) as f64 / total as f64
+                }
+                None => 0.0,
+            }),
             map,
         }
     }
@@ -1035,7 +1183,18 @@ impl Engine {
                 .cmp(&(a.down + a.up))
                 .then(a.addr.cmp(&b.addr))
         });
+        let mut trackers: Vec<_> = h.shared().trackers.iter().map(|t| t.to_string()).collect();
+        trackers.sort();
+        let hash = h.info_hash().as_string();
+        let (down_limit, up_limit) = self
+            .meta
+            .lock()
+            .get(&hash)
+            .map_or((0, 0), |m| (m.down_limit, m.up_limit));
         Ok(Details {
+            trackers,
+            down_limit,
+            up_limit,
             id,
             files,
             peers,
@@ -1073,19 +1232,14 @@ impl Engine {
     }
 
     /// Call every second or so. Reports finished downloads and applies the seeding limit.
-    pub async fn tick(&self, snap: &Snapshot) -> Vec<Event> {
-        let mut events = Vec::new();
+    pub async fn tick(self: &Arc<Self>, snap: &Snapshot) -> Vec<Event> {
+        let mut events = std::mem::take(&mut *self.trouble.lock());
         let ratio = self.settings.read().seed_ratio;
         for t in &snap.torrents {
             if t.shared && t.state == State::Error && self.pause(t.id).await.is_err() {
                 continue;
             }
-            if let Ok(h) = self.handle(t.id)
-                && runs_though_paused(&h)
-                && let Err(e) = self.session.pause(&h).await
-            {
-                tracing::warn!("cannot pause {}: {e:#}", t.name);
-            }
+            self.keep_word(t).await;
             match t.state {
                 State::Downloading => {
                     self.in_progress.lock().insert(t.id);
@@ -1097,6 +1251,7 @@ impl Engine {
                     });
                     self.save_meta();
                     self.mark_downloaded(t.id);
+                    self.put_away(t);
                 }
                 _ => {}
             }
@@ -1109,7 +1264,21 @@ impl Engine {
             }
         }
         self.follow_queue(snap).await;
+        self.follow_moves();
         events
+    }
+
+    /// Finished downloads may have a folder of their own. What the user put elsewhere stays.
+    fn put_away(&self, t: &Torrent) {
+        let s = self.settings();
+        let to = &s.done_folder;
+        let there = t.folder == *to || t.folder.parent() == Some(to);
+        if t.shared || there || !to.is_absolute() || !t.folder.starts_with(&s.folder) {
+            return;
+        }
+        if let Err(e) = self.move_to(t.id, to) {
+            tracing::warn!("cannot move {}: {e:#}", t.name);
+        }
     }
 
     /// Lets the system know that the finished files came from the internet.
@@ -1147,23 +1316,25 @@ impl Engine {
     }
 
     pub async fn stop(&self) {
+        self.leaving.store(true, Ordering::Relaxed);
+        self.stop_moves(None).await;
         self.snapshot(); // takes the last upload counters
         self.save_meta();
         self.session.stop().await;
     }
 }
 
-/// A pause at the very end of checking the files gets lost in the engine: it notes the pause
-/// and starts the torrent all the same.
-fn runs_though_paused(h: &ManagedTorrent) -> bool {
-    h.is_paused() && matches!(h.stats().state, TorrentStatsState::Live)
-}
-
 fn limits(s: &Settings) -> LimitsConfig {
     let (down, up) = s.effective_limits();
+    limits_of(down, up)
+}
+
+/// Data comes in chunks of 16 KB, and the engine cannot go slower than one a second.
+pub(crate) fn limits_of(down: u32, up: u32) -> LimitsConfig {
+    let bps = |n: u32| NonZeroU32::new(n).map(|n| n.max(const { NonZeroU32::new(16384).unwrap() }));
     LimitsConfig {
-        download_bps: NonZeroU32::new(down),
-        upload_bps: NonZeroU32::new(up),
+        download_bps: bps(down),
+        upload_bps: bps(up),
     }
 }
 
@@ -1172,7 +1343,7 @@ pub fn has_ipv6() -> bool {
     std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok()
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

@@ -27,7 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     engine::{Details, Engine, EngineOptions, Event, Preview, Snapshot, Unfinished, printable},
+    feeds::{self, Feeds},
+    import::Candidate,
     net,
+    remote::{self, Remote, RemoteView},
     safety::{plain_folder, safe_to_open},
     settings::{Settings, write_private},
     share::Progress,
@@ -288,8 +291,104 @@ async fn select_files(app: State<'_, App>, id: usize, files: HashSet<usize>) -> 
 }
 
 #[tauri::command]
+async fn set_limits(app: State<'_, App>, id: usize, down: u32, up: u32) -> Res<()> {
+    app.engine().await?.set_limits(id, down, up).map_err(text)
+}
+
+#[tauri::command]
+async fn set_trackers(app: State<'_, App>, id: usize, trackers: Vec<String>) -> Res<()> {
+    let e = app.engine().await?;
+    e.set_trackers(id, trackers).await.map_err(text)
+}
+
+#[tauri::command]
+async fn recheck(app: State<'_, App>, id: usize) -> Res<()> {
+    app.engine().await?.recheck(id).await.map_err(text)
+}
+
+#[tauri::command]
+async fn move_to(app: State<'_, App>, id: usize, folder: PathBuf) -> Res<()> {
+    app.engine().await?.move_to(id, &folder).map_err(text)
+}
+
+#[tauri::command]
+async fn cancel_move(app: State<'_, App>, id: usize) -> Res<()> {
+    app.engine().await?.cancel_move(id).map_err(text)
+}
+
+#[tauri::command]
 async fn set_settings(app: State<'_, App>, settings: Settings) -> Res<()> {
     app.engine().await?.set_settings(settings).map_err(text)
+}
+
+#[tauri::command]
+async fn look_for_others(app: State<'_, App>, folder: Option<PathBuf>) -> Res<Vec<Candidate>> {
+    app.engine()
+        .await?
+        .look_for_others(folder)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn import(app: State<'_, App>, key: usize) -> Res<usize> {
+    app.engine().await?.import(key).await.map_err(text)
+}
+
+#[tauri::command]
+fn feeds(feeds: State<'_, Arc<Feeds>>) -> Vec<feeds::View> {
+    feeds.view()
+}
+
+#[tauri::command]
+async fn add_feed(app: State<'_, App>, feeds: State<'_, Arc<Feeds>>, url: String) -> Res<()> {
+    let engine = app.engine().await?;
+    feeds.add(&engine, &url).await.map_err(text)
+}
+
+#[tauri::command]
+async fn change_feed(
+    handle: AppHandle,
+    app: State<'_, App>,
+    feeds: State<'_, Arc<Feeds>>,
+    url: String,
+    change: feeds::Change,
+) -> Res<()> {
+    feeds.change(&url, change).map_err(text)?;
+    feeds.take_new(&app.engine().await?, &url, feed_news(&handle));
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_feed(feeds: State<'_, Arc<Feeds>>, url: String) -> Res<()> {
+    feeds.remove(&url).map_err(text)
+}
+
+#[tauri::command]
+async fn check_feeds(
+    handle: AppHandle,
+    app: State<'_, App>,
+    feeds: State<'_, Arc<Feeds>>,
+) -> Res<()> {
+    feeds.check(&app.engine().await?, feed_news(&handle)).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn remote(remote: State<'_, Arc<Remote>>) -> RemoteView {
+    remote.view()
+}
+
+#[tauri::command]
+async fn set_remote(remote: State<'_, Arc<Remote>>, on: bool) -> Res<RemoteView> {
+    remote.set(on).await.map_err(text)?;
+    Ok(remote.view())
+}
+
+#[tauri::command]
+async fn renew_remote(remote: State<'_, Arc<Remote>>) -> Res<RemoteView> {
+    remote.renew().await.map_err(text)?;
+    Ok(remote.view())
 }
 
 /// Interfaces a VPN could be behind.
@@ -565,16 +664,22 @@ async fn ticker(handle: &AppHandle, engine: &Arc<Engine>) {
         let t = jiff::ZonedDateTime::now();
         engine.follow_clock(t.hour() as u16 * 60 + t.minute() as u16);
         let snap = engine.snapshot();
-        for Event::Finished { name, .. } in engine.tick(&snap).await {
-            if engine.settings().notify {
-                let title = handle.state::<App>().labels.lock().finished.clone();
-                let _ = handle
-                    .notification()
-                    .builder()
-                    .title(title)
-                    .body(name)
-                    .show();
-            }
+        for event in engine.tick(&snap).await {
+            let (title, body) = match event {
+                Event::Finished { name, .. } if engine.settings().notify => {
+                    (handle.state::<App>().labels.lock().finished.clone(), name)
+                }
+                Event::Finished { .. } => continue,
+                Event::Trouble { name, error } => {
+                    let _ = handle.emit("trouble", (&name, &error));
+                    if visible {
+                        continue;
+                    }
+                    (name, error)
+                }
+            };
+            let n = handle.notification().builder();
+            let _ = n.title(title).body(body).show();
         }
         if visible {
             let _ = handle.emit("tick", &snap);
@@ -654,6 +759,35 @@ async fn watch_updates(handle: AppHandle) {
     }
 }
 
+fn feed_news(handle: &AppHandle) -> impl Fn() + Clone + Send + 'static {
+    let handle = handle.clone();
+    move || {
+        let _ = handle.emit("feeds", ());
+    }
+}
+
+/// Looks at the subscriptions soon after the start and then a few times an hour.
+async fn watch_feeds(handle: AppHandle, feeds: Arc<Feeds>) {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    loop {
+        if !feeds.is_empty()
+            && let Ok(engine) = handle.state::<App>().engine().await
+            && !engine.blocked()
+        {
+            feeds.check(&engine, feed_news(&handle)).await;
+        }
+        tokio::time::sleep(feeds::EVERY).await;
+    }
+}
+
+/// Keeps the page for phones at the address the computer has now.
+async fn watch_remote(remote: Arc<Remote>) {
+    loop {
+        remote.follow().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
 fn engine_options(handle: &AppHandle) -> anyhow::Result<EngineOptions> {
     let paths = handle.path();
     Ok(EngineOptions {
@@ -726,7 +860,22 @@ pub fn run() {
             set_all_paused,
             remove,
             select_files,
+            set_limits,
+            set_trackers,
+            recheck,
+            move_to,
+            cancel_move,
             set_settings,
+            look_for_others,
+            import,
+            feeds,
+            add_feed,
+            change_feed,
+            remove_feed,
+            check_feeds,
+            remote,
+            set_remote,
+            renew_remote,
             links,
             check_proxy,
             starts_at_login,
@@ -761,6 +910,15 @@ pub fn run() {
 
             let opts = engine_options(&handle)?;
             tauri::async_runtime::spawn(run_engine(handle.clone(), tx, opts));
+            let data = handle.path().app_data_dir()?;
+            let feeds = Arc::new(Feeds::load(data.join("feeds.json")));
+            app.manage(feeds.clone());
+            let h = handle.clone();
+            let ask = Arc::new(move || h.state::<App>().engine_now());
+            let remote = Remote::new(data.join("remote.json"), ask, remote::home_addresses);
+            app.manage(remote.clone());
+            tauri::async_runtime::spawn(watch_feeds(handle.clone(), feeds));
+            tauri::async_runtime::spawn(watch_remote(remote));
             tauri::async_runtime::spawn(watch_updates(handle));
             Ok(())
         })

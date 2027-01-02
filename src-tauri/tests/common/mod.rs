@@ -15,6 +15,7 @@ use librqbit::{
     create_torrent, spawn_utils::BlockingSpawner,
 };
 use roy_lib::engine::{Engine, EngineOptions, Event, Snapshot, Torrent, has_ipv6};
+use roy_lib::safety::stored_name;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -128,6 +129,13 @@ impl Swarm {
         let torrent_file = dir.path().join("album.torrent");
         std::fs::write(&torrent_file, &bytes).unwrap();
 
+        // Roy's names for disguised programs hold for the whole process, the seeder included.
+        let _ = librqbit::STORED_NAME.set(stored_name);
+        for (name, _) in files {
+            let stored = stored_name(name.into());
+            std::fs::rename(content.join(name), content.join(stored)).unwrap();
+        }
+
         let handle = seeder
             .add_torrent(
                 AddTorrent::from_bytes(bytes),
@@ -172,7 +180,11 @@ impl Swarm {
 }
 
 /// Polls like the app does, collecting events, until `ok` holds.
-pub async fn wait(e: &Engine, what: &str, ok: impl Fn(&Torrent) -> bool) -> (Torrent, Vec<Event>) {
+pub async fn wait(
+    e: &Arc<Engine>,
+    what: &str,
+    ok: impl Fn(&Torrent) -> bool,
+) -> (Torrent, Vec<Event>) {
     let t0 = Instant::now();
     let mut events = vec![];
     loop {

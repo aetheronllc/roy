@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import type { Boot, Details, Labels, Link, Preview, Settings, Snapshot } from './types'
+import type { Boot, Candidate, Details, Feed, FeedRules, Labels, Link, Preview, Remote, Settings, Snapshot } from './types'
 
 const tauri = {
   boot: () => invoke<Boot>('boot'),
@@ -28,6 +28,21 @@ const tauri = {
   remove: (id: number, deleteFiles: boolean) => invoke<void>('remove', { id, deleteFiles }),
   selectFiles: (id: number, files: number[]) => invoke<void>('select_files', { id, files }),
   setSettings: (settings: Settings) => invoke<void>('set_settings', { settings }),
+  setLimits: (id: number, down: number, up: number) => invoke<void>('set_limits', { id, down, up }),
+  setTrackers: (id: number, trackers: string[]) => invoke<void>('set_trackers', { id, trackers }),
+  recheck: (id: number) => invoke<void>('recheck', { id }),
+  moveTo: (id: number, folder: string) => invoke<void>('move_to', { id, folder }),
+  cancelMove: (id: number) => invoke<void>('cancel_move', { id }),
+  lookForOthers: (folder: string | null) => invoke<Candidate[]>('look_for_others', { folder }),
+  import: (key: number) => invoke<number>('import', { key }),
+  feeds: () => invoke<Feed[]>('feeds'),
+  addFeed: (url: string) => invoke<void>('add_feed', { url }),
+  changeFeed: (url: string, change: FeedRules) => invoke<void>('change_feed', { url, change }),
+  removeFeed: (url: string) => invoke<void>('remove_feed', { url }),
+  checkFeeds: () => invoke<void>('check_feeds'),
+  remote: () => invoke<Remote>('remote'),
+  setRemote: (on: boolean) => invoke<Remote>('set_remote', { on }),
+  renewRemote: () => invoke<Remote>('renew_remote'),
   links: () => invoke<Link[]>('links'),
   checkProxy: (settings: Settings) => invoke<void>('check_proxy', { settings }),
   startsAtLogin: () => invoke<boolean>('starts_at_login'),
@@ -44,6 +59,9 @@ const tauri = {
   setTheme: (t: 'light' | 'dark' | null) => getCurrentWindow().setTheme(t),
   onTick: (f: (s: Snapshot) => void) => listen<Snapshot>('tick', (e) => f(e.payload)),
   onOpened: (f: () => void) => listen('opened', f),
+  onFeeds: (f: () => void) => listen('feeds', f),
+  onTrouble: (f: (name: string, error: string) => void) =>
+    listen<[string, string]>('trouble', (e) => f(...e.payload)),
   onUpdate: (f: () => void) => listen('update', f),
   /** Files dragged from the desktop: hover state, then paths. */
   onDrag: (hover: (paths: string[] | null) => void, drop: (paths: string[]) => void) =>

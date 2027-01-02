@@ -10,6 +10,8 @@ use std::{
 use anyhow::{Context, bail};
 use sha1::{Digest, Sha1};
 
+use crate::bencode::put;
+
 /// Shared with the UI while hashing, which takes minutes for a big folder.
 #[derive(Default)]
 pub struct Progress {
@@ -67,15 +69,15 @@ pub fn make(path: &Path, progress: &Progress) -> anyhow::Result<Made> {
         t.extend(b"5:filesl");
         for (parts, _, size) in &files {
             t.extend(format!("d6:lengthi{size}e4:pathl").bytes());
-            parts.iter().for_each(|p| string(&mut t, p.as_bytes()));
+            parts.iter().for_each(|p| put(&mut t, p.as_bytes()));
             t.extend(b"ee");
         }
         t.extend(b"e");
     }
     t.extend(b"4:name");
-    string(&mut t, name.as_bytes());
+    put(&mut t, name.as_bytes());
     t.extend(format!("12:piece lengthi{piece}e6:pieces").bytes());
-    string(&mut t, &hashes);
+    put(&mut t, &hashes);
     t.extend(b"ee");
 
     let folder = if single {
@@ -129,11 +131,6 @@ fn hash(
 /// Around a thousand pieces, from 64 KB to 16 MB each.
 fn piece_length(total: u64) -> u64 {
     (total / 1000).next_power_of_two().clamp(64 << 10, 16 << 20)
-}
-
-fn string(out: &mut Vec<u8>, s: &[u8]) {
-    out.extend(format!("{}:", s.len()).bytes());
-    out.extend_from_slice(s);
 }
 
 fn text(s: &std::ffi::OsStr) -> anyhow::Result<String> {

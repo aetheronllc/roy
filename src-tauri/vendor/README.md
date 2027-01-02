@@ -3,6 +3,12 @@
 Parts of [rqbit](https://github.com/ikatson/rqbit) 9.1.0, Apache-2.0. Every change is marked
 with a `Roy:` comment. Drop a folder and its `[patch.crates-io]` line once the fix is upstream.
 
+`librqbit`: the web interface, examples and tests are left out.
+
+- The speed limits of a single torrent can be changed while it runs.
+- Files can have another name on the disk than in the torrent.
+- Proxy logins and passwords are sent as they are, not as they look inside a URL.
+
 `librqbit-core`: what a torrent claims about itself is checked before anything uses it.
 
 - A piece length of zero, sizes that overflow, and fewer hashes than pieces are refused. They used to crash the engine or reserve memory at will.

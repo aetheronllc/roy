@@ -39,6 +39,11 @@
     if (f) store.save({ folder: f })
   }
 
+  async function doneFolder() {
+    const f = await store.run(api.pickFolder(s.doneFolder || s.folder))
+    if (f) store.save({ doneFolder: f })
+  }
+
   async function takeMagnets() {
     await store.run(api.takeMagnetLinks())
     magnets = await api.magnetHandler()
@@ -52,8 +57,8 @@
   async function reset() {
     if (!sure) return void (sure = true)
     // Never quietly goes back from a VPN to the open network.
-    const { folder, lang, route, vpn, proxy, proxyUser, proxyPass } = s
-    await store.save({ ...store.boot!.defaults, folder, lang, route, vpn, proxy, proxyUser, proxyPass })
+    const { folder, doneFolder, lang, route, vpn, proxy, proxyUser, proxyPass } = s
+    await store.save({ ...store.boot!.defaults, folder, doneFolder, lang, route, vpn, proxy, proxyUser, proxyPass })
     sure = false
   }
 </script>
@@ -100,6 +105,16 @@
         </span>
         <button class="btn" onclick={folder}>{t.change}</button>
       </div>
+      <div class="set">
+        <span class="grow">
+          <span>{t.setDone}</span>
+          <span class="cut soft" title={s.doneFolder}>{s.doneFolder || t.setDoneOff}</span>
+        </span>
+        <span class="unit">
+          {#if s.doneFolder}<button class="btn" onclick={() => store.save({ doneFolder: '' })}>{t.turnOff}</button>{/if}
+          <button class="btn" onclick={doneFolder}>{s.doneFolder ? t.change : t.choose}</button>
+        </span>
+      </div>
       <label>
         <span>{t.setMaxActive}</span>
         <input
@@ -128,6 +143,15 @@
       </label>
       {@render check(t.setNotify, 'notify')}
       {@render check(t.setAwake, 'stayAwake')}
+      <div class="set">
+        <span>{t.importRow}</span>
+        <button
+          class="btn"
+          onclick={() => {
+            store.settingsTab = null
+            store.importing = true
+          }}>{t.importDo}</button>
+      </div>
       {#if magnets !== null}
         <div class="set">
           <span>{t.setMagnet}</span>
@@ -239,5 +263,8 @@
   }
   .unit .field {
     width: 124px;
+  }
+  .unit .btn {
+    color: var(--ink);
   }
 </style>

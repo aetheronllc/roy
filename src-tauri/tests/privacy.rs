@@ -172,7 +172,7 @@ async fn a_proxy_carries_everything_or_nothing() {
     let _turn = TURN.lock().await;
     let p = places("tracker.invalid", Some([203, 0, 113, 7])).await;
     let seeder = ([127, 0, 0, 1], p.swarm.seeder_port).into();
-    let (proxy, mut went) = proxy(p.tracker, seeder, Some(("me", "s3cret"))).await;
+    let (proxy, mut went) = proxy(p.tracker, seeder, Some(("me", "s@c:re/т%40"))).await;
 
     let e = p.swarm.engine().await;
     assert!(e.listen_port().is_some());
@@ -180,7 +180,7 @@ async fn a_proxy_carries_everything_or_nothing() {
         route: RouteKind::Proxy,
         proxy: proxy.to_string(),
         proxy_user: "me".into(),
-        proxy_pass: "s3cret".into(),
+        proxy_pass: "s@c:re/т%40".into(),
         ..e.settings()
     };
     check_proxy(&set).await.unwrap();

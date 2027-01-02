@@ -29,6 +29,9 @@ class Store {
   /** Sources waiting in the "add" sheet. Null: closed; empty: asking for a link. */
   adding = $state.raw<string[] | null>(null)
   removing = $state.raw<number[] | null>(null)
+  feedsOpen = $state(false)
+  /** The sheet that takes over torrents of other clients. */
+  importing = $state(false)
   /** The open tab of the settings. Null: closed. */
   settingsTab = $state<SettingsTab | null>(null)
   port = $state<number | null>(null)
@@ -159,6 +162,14 @@ class Store {
     if (torrents.length) this.open(torrents)
     else if (rest.length === 1) this.sharing = rest[0]!
     else this.say(this.t.shareOne, true)
+  }
+
+  async move(ids: number[]) {
+    const from = this.torrents.find((t) => t.id === ids[0])?.folder
+    const to = await this.run(api.pickFolder(from))
+    if (!to) return
+    for (const id of ids) await this.run(api.moveTo(id, to))
+    await this.refresh()
   }
 
   async pickFiles() {

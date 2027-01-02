@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
@@ -32,6 +32,7 @@ const env = {
 const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
 
 let driver, swarm, web, webUrl, magnet, roy
+const feed = []
 const outside = [] // requests that only an injected script would make
 
 function setSettings(s) {
@@ -53,6 +54,19 @@ function torrent(name, files) {
   const pieces = 'h'.repeat(20 * Math.ceil((files.length * 100) / 16384))
   return Buffer.from(`d4:infod5:filesl${list}e4:name${s(name)}12:piece lengthi16384e6:pieces${s(pieces)}ee`)
 }
+
+/** A torrent of one file with these bytes. */
+function whole(name, bytes) {
+  const s = (v) => Buffer.concat([Buffer.from(`${v.length}:`), v])
+  const sum = createHash('sha1').update(bytes).digest()
+  const info = Buffer.concat([
+    Buffer.from(`d6:lengthi${bytes.length}e4:name${Buffer.byteLength(name)}:${name}12:piece lengthi16384e6:pieces`), s(sum), Buffer.from('e'),
+  ])
+  const hash = createHash('sha1').update(info).digest('hex')
+  return { hash, torrent: Buffer.concat([Buffer.from('d4:info'), info, Buffer.from('e')]) }
+}
+const invoke = (cmd, args) => roy.jsAsync((cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args), cmd, args)
+const noErrors = async () => assert.deepEqual(await roy.js(() => window.broken ?? []), [], 'no script errors')
 
 /** Collects errors in the page, which otherwise pass without a trace. */
 const watchErrors = () =>
@@ -116,6 +130,8 @@ before(async () => {
         `<svg onload=window.pwned=1>.mkv`,
       ]),
     '/risky.torrent': () => torrent('Film', ['Film.mkv', 'Film.mkv.exe', 'Codec/setup.exe']),
+    '/feed.rss': () => Buffer.from(`<rss><channel><title>Shows</title>${feed.join('')}</channel></rss>`),
+    '/episode.torrent': () => torrent('Show S01E02', ['Show S01E02.mkv']),
     '/page.html': () => Buffer.from('<html>hello</html>'),
   }
   web = createServer((q, r) => {
@@ -421,6 +437,97 @@ test('the right-click menu does what it says', async () => {
   assert.deepEqual(await roy.js(() => window.broken ?? []), [], 'no script errors')
 })
 
+test('a torrent has options of its own: limits, trackers, another check', async () => {
+  const state = (s) => roy.until(s, (s) => document.querySelector('[data-id] .state').innerText === s, s)
+  await roy.js(() => document.querySelector('aside') || document.querySelector('[data-id]').click())
+  await roy.until('the tab', () => [...document.querySelectorAll('aside [role=tab]')].find((t) => t.innerText === 'Options')?.click() ?? true)
+  await roy.until('the trackers', () => document.querySelector('#trackers')?.value.startsWith('http://127.0.0.1'))
+  await roy.js(() => {
+    const i = document.querySelectorAll('aside .unit input')[1]
+    i.value = '1,5'
+    i.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const id = await roy.js(() => Number(document.querySelector('[data-id]').dataset.id))
+  for (let i = 0; i < 50 && (await invoke('details', { id })).upLimit !== 1.5 * MB; i++) await sleep(100)
+  assert.equal((await invoke('details', { id })).upLimit, 1.5 * MB)
+
+  const old = await roy.js(() => document.querySelector('#trackers').value)
+  // Typing through the driver loses line breaks.
+  const write = (v) => roy.js((v) => {
+    const a = document.querySelector('#trackers')
+    a.value = v
+    a.dispatchEvent(new Event('input', { bubbles: true }))
+  }, v)
+  await write(`${old}\nnonsense`)
+  await roy.click('Save')
+  await roy.sees('not a tracker address: nonsense')
+  await write(`${old}\nudp://127.0.0.1:9/announce`)
+  await roy.click('Save')
+  await roy.until('two trackers', () => ![...document.querySelectorAll('aside button')].some((b) => b.innerText === 'Save'))
+  assert.equal((await invoke('details', { id })).trackers.length, 2)
+  await roy.shot('options')
+
+  await state('Seeding')
+  await roy.rightClick('[data-id]')
+  await roy.click('Check the files again')
+  await state('Seeding')
+  await noErrors()
+})
+
+test('moving to another folder and back', async () => {
+  const id = await roy.js(() => Number(document.querySelector('[data-id]').dataset.id))
+  const to = join(home, 'Another folder')
+  const there = (dir) => roy.until(dir, (dir) => document.querySelector('aside dd').title === dir, dir)
+  await invoke('move_to', { id, folder: to }) // the system dialog is out of reach here
+  await there(join(to, 'Demo'))
+  assert.ok(existsSync(join(to, 'Demo/Film.mkv')) && !existsSync(join(downloads, 'Demo')))
+  await roy.until('seeding', () => document.querySelector('[data-id] .state').innerText === 'Seeding')
+  await invoke('move_to', { id, folder: downloads })
+  await there(join(downloads, 'Demo'))
+  await roy.until('seeding', () => document.querySelector('[data-id] .state').innerText === 'Seeding')
+  await noErrors()
+})
+
+test('a phone with the code can look and give orders', async (ctx) => {
+  const on = await (async () => {
+    let r = await invoke('remote', {})
+    await openSettings('Network')
+    await tick('Control from a phone')
+    for (let i = 0; i < 50 && !r.on; i++, await sleep(100)) r = await invoke('remote', {})
+    return r
+  })()
+  await closeSheet()
+  if (on.error) {
+    await invoke('set_remote', { on: false })
+    return ctx.skip(on.error)
+  }
+  await openSettings('Network')
+  await roy.until('the code', () => document.querySelector('svg[aria-label="QR code for the phone"]'))
+  await roy.js(() => document.querySelector('dialog .content').scrollTo(0, 9999))
+  await roy.shot('phone-settings')
+  await closeSheet()
+
+  const [base, key] = on.links[0].split('/#k=')
+  const page = await (await fetch(`${base}/app.js`)).text()
+  assert.ok(!page.includes(key))
+  const session = await (await fetch(`${base}/hello`, { method: 'POST' })).text()
+  let n = 0
+  const ask = async (body) => {
+    const text = JSON.stringify(body)
+    const sign = createHmac('sha256', Buffer.from(key, 'hex')).update(`${session}\n${++n}\n${text}`).digest('hex')
+    return (await fetch(`${base}/api`, { method: 'POST', body: text, headers: { 'x-roy': `${session}.${n}.${sign}` } })).json()
+  }
+  const [t] = (await ask({ do: 'list' })).torrents
+  assert.deepEqual([t.name, t.state], ['Demo', 'seeding'])
+  await ask({ do: 'pause', id: t.id })
+  await roy.until('done', () => document.querySelector('[data-id] .state').innerText === 'Done')
+  await ask({ do: 'resume', id: t.id })
+  await roy.until('seeding', () => document.querySelector('[data-id] .state').innerText === 'Seeding')
+  if (process.env.ROY_PHONE) execFileSync('sh', ['-c', process.env.ROY_PHONE, 'sh', on.links[0]], { stdio: 'inherit' })
+  await invoke('set_remote', { on: false })
+  await assert.rejects(fetch(base))
+})
+
 test('filters, search and keyboard', async () => {
   await roy.click('Downloading')
   await roy.sees('Nothing here right now')
@@ -490,4 +597,51 @@ test('a .torrent from the command line; files on disk are noticed and reused', a
   await roy.sees('Drop a torrent here')
   assert.ok(!existsSync(join(downloads, 'Demo')))
   assert.ok(existsSync(downloads))
+})
+
+test('takes over a torrent from qBittorrent', async () => {
+  const bytes = Buffer.from('a film, more or less')
+  const { hash, torrent } = whole('Old film.mkv', bytes)
+  const [dir, save] = [join(env.XDG_DATA_HOME, 'qBittorrent/BT_backup'), join(home, 'Films')]
+  for (const d of [dir, save]) mkdirSync(d, { recursive: true })
+  writeFileSync(join(save, 'Old film.mkv'), bytes)
+  writeFileSync(join(dir, `${hash}.torrent`), torrent)
+  writeFileSync(join(dir, `${hash}.fastresume`), `d6:pausedi0e6:pieces1:\u00019:save_path${save.length}:${save}e`)
+  await roy.click('Take over from qBittorrent')
+  await roy.sees('Old film.mkv')
+  await roy.shot('import')
+  await roy.click('Take over 1')
+  await roy.sees('1 torrent taken over')
+  await roy.until('seeding', () => document.querySelector('[data-id] .state')?.innerText === 'Seeding')
+  assert.ok(existsSync(join(dir, `${hash}.torrent`)), 'its own files stay')
+  await roy.click('[data-id]')
+  await roy.click('Remove')
+  await roy.click('Remove, keep files')
+  await roy.sees('Drop a torrent here')
+})
+
+test('a subscription downloads what is new', async () => {
+  feed.push(`<item><title>Show S01E01</title><link>${webUrl}/xss.torrent</link></item>`)
+  await roy.click('Subscriptions')
+  await roy.type('dialog form input', `${webUrl}/page.html`)
+  await roy.click('Subscribe')
+  await roy.sees('this page is not a subscription')
+  await roy.type('dialog form input', `${webUrl}/feed.rss`)
+  await roy.click('Subscribe')
+  await roy.sees('Show S01E01')
+  await tick('Download new ones')
+  await sleep(500)
+  feed.push(`<item><title>Show S01E02</title><link>${webUrl}/episode.torrent</link></item>`)
+  await roy.click('Check now')
+  await roy.until('the episode dealt with', () => document.querySelectorAll('dialog [aria-label="Dealt with"]').length === 2)
+  await roy.shot('feeds')
+  await closeSheet()
+  await roy.until('the torrent', () => document.querySelectorAll('[data-id]').length === 1 && document.querySelector('[data-id] .name').innerText === 'Show S01E02')
+  await roy.click('Subscriptions')
+  await roy.click('Shows')
+  await roy.click('Unsubscribe')
+  await roy.click('Yes, unsubscribe')
+  await roy.sees('Many sites list new torrents')
+  await closeSheet()
+  await noErrors()
 })
