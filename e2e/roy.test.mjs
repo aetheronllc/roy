@@ -135,7 +135,11 @@ after(async () => {
   web?.close()
   vpn('link', 'del', 'vpn-roy')
   await sleep(500)
-  rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  try {
+    rmSync(home, { recursive: true, force: true, maxRetries: 20 })
+  } catch (e) {
+    console.log(`left behind: ${e.message}`) // something may still be writing there on its way out
+  }
 })
 
 test('starts empty and explains what to do', async () => {

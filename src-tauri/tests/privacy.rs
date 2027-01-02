@@ -295,7 +295,11 @@ async fn sockets_stay_on_the_chosen_interface() {
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(e.snapshot().torrents[0].have, 0);
     assert_eq!(p.asked.load(Relaxed), before);
-    assert!(!p.udp_asked(Duration::from_millis(1)).await);
+    // macOS lets UDP through to the computer itself whatever it is tied to. That it lets nothing
+    // out is checked in network.rs, with an interface that leads nowhere.
+    if !cfg!(target_os = "macos") {
+        assert!(!p.udp_asked(Duration::from_millis(1)).await);
+    }
     e.stop().await;
 }
 
