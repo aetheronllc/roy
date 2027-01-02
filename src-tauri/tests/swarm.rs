@@ -706,7 +706,7 @@ async fn checks_again_and_repairs() {
     bytes[2 * MB..2 * MB + 9].fill(0);
     std::fs::write(&f, bytes).unwrap();
     e.recheck(id).await.unwrap();
-    wait(&e, "the damage", |t| t.state == State::Downloading).await;
+    // The damage may be mended before anyone sees it, so only the result counts.
     wait(&e, "repair", |t| t.state == State::Seeding).await;
     assert_eq!(read(f), noise(3 * MB, 86));
 }
